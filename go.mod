@@ -9,9 +9,9 @@ require github.com/urfave/cli/v3 v3.14.0
 require go.uber.org/goleak v1.3.0
 
 require (
-	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/term v0.45.0 // indirect
-	mvdan.cc/sh/v3 v3.14.1
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/term v0.48.0 // indirect
+	mvdan.cc/sh/v3 v3.15.0
 )
 
 require (
