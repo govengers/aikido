@@ -15,7 +15,7 @@ require (
 )
 
 require (
-	github.com/benhoyt/goawk v1.32.0
+	github.com/benhoyt/goawk v1.33.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674 // the fix of GO-2026-6278, untagged after v1.5.3: back to a tag once one carries it
 	github.com/govengers/wide-event-logger v1.0.0
 	github.com/itchyny/gojq v0.12.20
