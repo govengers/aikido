@@ -23,7 +23,7 @@ Coding agents: start at [llms.txt](llms.txt) and [docs/wiki/Home.md](docs/wiki/H
 - Spend budget: `llm/budget` refuses model calls once a user's, tenant's or global limit per day or month is spent and charges the provider-billed cost, with the image, video, speech and decision capabilities still reachable.
 - Built-in file tools over any `vfs.Storage`: `read_file` (numbered lines), `write_file`, `edit_file`, `multi_edit`, `move_file`, `delete_file`, `list_files`, `grep`, `glob`, `search`, plus an optional `todo_write` plan tool.
 - File stores: memory, a directory confined by `os.Root`, any `fs.FS`; a copy-on-write overlay with change list and unified diff, mounts by path prefix; conformance suites for your own backends.
-- Images (chat and images endpoint), video jobs, text-to-speech, transcription with a correcting vocabulary, decision models; a `voice` package with speech in and out around an agent turn and an NDJSON `net/http` handler.
+- Images (chat and images endpoint), video jobs, text-to-speech, transcription with a correcting vocabulary, decision models; a `voice` package with speech in and out around an agent turn, an NDJSON `net/http` handler, and hands-free live calls with barge-in on streaming speech (`llm/elevenlabs`).
 - `tools/shell`, an opt-in virtual bash over the same file stores: pipes, loops, redirects and GNU-compatible commands (grep, sed, find, xargs, jq, awk, ...) checked against GNU in CI, with no host access unless the caller allows a program (git, kubectl).
 - Observability without logging: `llm.NewObservedClient` reports every model call to observers; adapters export Prometheus metrics (requests, duration, tokens, cost), OpenTelemetry GenAI spans and summed `llm.*` wide-event fields. `llm.Capability` finds an optional capability behind such decorators.
 - No host shell, no network tools, no logging, no environment reads in the library.
@@ -123,7 +123,8 @@ One completion, from [examples/chat-oneshot/main.go](examples/chat-oneshot/main.
 | [`vfs/memory`, `vfs/osfs`, `vfs/embedfs`](docs/wiki/Files.md#backends) | backends |
 | [`vfs/overlay`](docs/wiki/Files.md#overlay), [`vfs/mount`](docs/wiki/Files.md#mount) | copy-on-write with diff, mounts by prefix |
 | [`vfs/vfstest`](docs/wiki/Files.md#writing-your-own-backend) | conformance suite |
-| [`voice`](docs/wiki/Voice.md) | speech in and out around an agent turn, NDJSON handler |
+| [`voice`](docs/wiki/Voice.md) | speech in and out around an agent turn, NDJSON handler, live calls with barge-in |
+| [`llm/elevenlabs`](docs/wiki/Voice.md#live-calls) | streaming transcription and speech (ElevenLabs Scribe realtime, eleven v4 text-to-dialogue) |
 | [`cmd/aikido`](docs/wiki/CLI.md) | the CLI |
 
 ## Docs

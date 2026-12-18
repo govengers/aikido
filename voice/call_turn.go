@@ -1,0 +1,291 @@
+package voice
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/govengers/aikido/agent"
+	"github.com/govengers/aikido/llm"
+)
+
+// CallEventKind identifies a CallEvent.
+type CallEventKind string
+
+// The kinds of CallEvent; CallEvent lists the fields each one sets.
+const (
+	EventPartial     CallEventKind = "partial"
+	EventUtterance   CallEventKind = "utterance"
+	EventReplyText   CallEventKind = "reply_text"
+	EventReplyAudio  CallEventKind = "reply_audio"
+	EventReplyTool   CallEventKind = "reply_tool"
+	EventReplyResult CallEventKind = "reply_tool_result"
+	EventPause       CallEventKind = "pause"
+	EventResume      CallEventKind = "resume"
+	EventInterrupted CallEventKind = "interrupted"
+	EventTurnEnd     CallEventKind = "turn_end"
+	EventCallError   CallEventKind = "call_error"
+)
+
+// CallEvent is one item of a Call's stream.
+//
+//   - EventPartial: Text is the caller's running transcript, each replacing
+//     the one before.
+//   - EventUtterance: Text is the caller's finished turn, answered by Turn.
+//   - EventReplyText: Text is the next piece of Turn's reply.
+//   - EventReplyAudio: Audio is the next sound of Turn's reply, PCM at
+//     CallOptions.Speech's sample rate.
+//   - EventReplyTool, EventReplyResult: ToolCall, ToolResult of Turn's
+//     agent run. A long tool call is where a v2 narrator would speak.
+//   - EventPause: the caller talks over Turn; hold its playback.
+//   - EventResume: it was a backchannel or noise; play Turn on.
+//   - EventInterrupted: Turn was stopped; drop what is not played yet.
+//   - EventTurnEnd: Turn ran to its end; EndReason and Timing are set.
+//   - EventCallError: Err; with Turn set only that turn failed, without the
+//     call ended (Events closes next).
+type CallEvent struct {
+	Kind       CallEventKind
+	Turn       int
+	Text       string
+	Audio      []byte
+	ToolCall   *llm.ToolCall
+	ToolResult *agent.ToolResult
+	EndReason  agent.EndReason
+	Timing     *TurnTiming
+	Err        error
+}
+
+// TurnTiming is how fast a turn answered, measured from the moment the
+// caller's turn was committed (the greeting: from the start). Zero means it
+// did not happen.
+type TurnTiming struct {
+	FirstText  time.Duration
+	FirstAudio time.Duration
+	Total      time.Duration
+}
+
+// turnResult is what a turn reports to the call's loop.
+type turnResult struct {
+	turn     *callTurn
+	reason   agent.EndReason
+	messages []llm.Message // the reply, tool calls included
+	err      error
+}
+
+// callTurn is one reply of the call: the agent's run and its speech.
+type callTurn struct {
+	call      *Call
+	number    int
+	utterance string // empty for the greeting
+	started   time.Time
+	cancel    context.CancelFunc
+
+	speaking   atomic.Bool  // sound was handed out
+	firstText  atomic.Int64 // nanoseconds after started
+	firstAudio atomic.Int64
+	finished   atomic.Int64
+
+	spokenMutex sync.Mutex
+	spoken      strings.Builder // what was handed to the speech so far
+
+	// owned by run
+	speech      llm.LiveSpeech
+	speechReady chan struct{}
+	speechError error
+	pending     string // reply text not yet a whole sentence
+	afterTool   bool   // a tool ran since the last text
+	audioDone   chan struct{}
+}
+
+// run answers messages (or says the greeting when messages is empty) and
+// returns once the last sound was handed out or ctx is over.
+func (t *callTurn) run(ctx context.Context, messages []llm.Message) turnResult {
+	t.openSpeech(ctx)
+	defer t.closeSpeech()
+	result := turnResult{turn: t, reason: agent.EndReasonStop}
+	if len(messages) == 0 {
+		t.say(ctx, t.call.options.Greeting)
+		result.messages = []llm.Message{{Role: llm.RoleAssistant, Content: t.call.options.Greeting}}
+	} else {
+		result = t.answer(ctx, messages)
+	}
+	if result.err == nil {
+		result.err = t.finishSpeech(ctx)
+	}
+	t.finished.Store(int64(time.Since(t.started)))
+	return result
+}
+
+// answer runs the agent and speaks its text sentence by sentence; what the
+// model says before a tool call is spoken while the tool runs.
+func (t *callTurn) answer(ctx context.Context, messages []llm.Message) turnResult {
+	result := turnResult{turn: t, reason: agent.EndReasonError}
+	events, err := t.call.options.Runner.RunWithMessages(ctx, messages)
+	if err != nil {
+		result.err = fmt.Errorf("aikido/voice: call: run: %w", err)
+		return result
+	}
+	recorded := make(chan agent.Event, eventBufferSize)
+	produced := make(chan []llm.Message, 1)
+	go func() {
+		drained, _ := agent.Drain(recorded) // the run's failure is read from its events below
+		produced <- drained
+	}()
+	var answered bool
+	for event := range events {
+		recorded <- event
+		answered = t.take(ctx, event, &result) || answered
+	}
+	close(recorded)
+	result.messages = <-produced
+	t.say(ctx, t.pending)
+	t.pending = ""
+	if result.err == nil && ctx.Err() == nil && !answered {
+		result.err = errNoAnswer
+	}
+	return result
+}
+
+// take handles one event of the agent's run and reports whether it was text.
+func (t *callTurn) take(ctx context.Context, event agent.Event, result *turnResult) bool {
+	switch event.Kind {
+	case agent.EventText:
+		text := event.Text
+		if t.afterTool && t.spokenText() != "" && !strings.HasPrefix(text, " ") {
+			text = " " + text // the replies before and after a lookup are one text
+		}
+		t.afterTool = false
+		t.firstText.CompareAndSwap(0, int64(time.Since(t.started)))
+		t.call.emit(ctx, CallEvent{Kind: EventReplyText, Turn: t.number, Text: text})
+		sentences, rest := splitSentences(t.pending + text)
+		t.pending = rest
+		for _, sentence := range sentences {
+			t.say(ctx, sentence)
+		}
+		return text != ""
+	case agent.EventToolCall:
+		t.afterTool = true
+		t.say(ctx, t.pending)
+		t.pending = ""
+		t.call.emit(ctx, CallEvent{Kind: EventReplyTool, Turn: t.number, ToolCall: event.ToolCall})
+	case agent.EventToolResult:
+		t.call.emit(ctx, CallEvent{Kind: EventReplyResult, Turn: t.number, ToolResult: event.ToolResult})
+	case agent.EventError:
+		if result.err == nil {
+			result.err = fmt.Errorf("aikido/voice: call: model: %w", event.Err)
+		}
+	case agent.EventEnd:
+		result.reason = event.EndReason
+	default:
+		// thinking, images and usage have no place in a spoken reply
+	}
+	return false
+}
+
+// openSpeech opens the reply's speech beside the model's first call, so the
+// socket is ready when the first sentence is.
+func (t *callTurn) openSpeech(ctx context.Context) {
+	t.speechReady = make(chan struct{})
+	t.audioDone = make(chan struct{})
+	go func() {
+		defer close(t.speechReady)
+		speech, err := t.call.options.Speaker.SpeakLive(ctx, t.call.options.Speech)
+		if err != nil {
+			t.speechError = fmt.Errorf("aikido/voice: call: open speech: %w", err)
+			close(t.audioDone)
+			return
+		}
+		t.speech = speech
+		go t.handOutAudio(ctx)
+	}()
+}
+
+// handOutAudio forwards the speech's sound until it ends.
+func (t *callTurn) handOutAudio(ctx context.Context) {
+	defer close(t.audioDone)
+	for chunk := range t.speech.Audio() {
+		if t.firstAudio.CompareAndSwap(0, int64(time.Since(t.started))) {
+			t.speaking.Store(true)
+		}
+		t.call.emit(ctx, CallEvent{Kind: EventReplyAudio, Turn: t.number, Audio: chunk})
+	}
+}
+
+// say hands text to the speech once it is open.
+func (t *callTurn) say(ctx context.Context, text string) {
+	spoken := Speakable(text)
+	if spoken == "" || ctx.Err() != nil {
+		return
+	}
+	select {
+	case <-t.speechReady:
+	case <-ctx.Done():
+		return
+	}
+	if t.speech == nil {
+		return
+	}
+	if err := t.speech.Say(spoken); err != nil && t.speechError == nil {
+		t.speechError = fmt.Errorf("aikido/voice: call: speak: %w", err)
+		return
+	}
+	t.spokenMutex.Lock()
+	defer t.spokenMutex.Unlock()
+	if t.spoken.Len() > 0 {
+		t.spoken.WriteByte(' ')
+	}
+	t.spoken.WriteString(spoken)
+}
+
+// finishSpeech ends the speech's text and waits for its last sound.
+func (t *callTurn) finishSpeech(ctx context.Context) error {
+	select {
+	case <-t.speechReady:
+	case <-ctx.Done():
+		return nil
+	}
+	if t.speech != nil && t.speechError == nil {
+		if err := t.speech.Finish(); err != nil {
+			t.speechError = fmt.Errorf("aikido/voice: call: finish speech: %w", err)
+		}
+	}
+	select {
+	case <-t.audioDone:
+	case <-ctx.Done():
+		return nil
+	}
+	if t.speechError != nil {
+		return t.speechError
+	}
+	if t.speech != nil && t.speech.Err() != nil {
+		return fmt.Errorf("aikido/voice: call: speech: %w", t.speech.Err())
+	}
+	return nil
+}
+
+// closeSpeech closes the speech, also one still opening when the turn ends.
+func (t *callTurn) closeSpeech() {
+	go func() {
+		<-t.speechReady
+		if t.speech != nil {
+			_ = t.speech.Close()
+		}
+	}()
+}
+
+func (t *callTurn) spokenText() string {
+	t.spokenMutex.Lock()
+	defer t.spokenMutex.Unlock()
+	return t.spoken.String()
+}
+
+func (t *callTurn) timing() TurnTiming {
+	return TurnTiming{
+		FirstText:  time.Duration(t.firstText.Load()),
+		FirstAudio: time.Duration(t.firstAudio.Load()),
+		Total:      time.Duration(t.finished.Load()),
+	}
+}
