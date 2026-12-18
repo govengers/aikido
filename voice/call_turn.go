@@ -18,17 +18,18 @@ type CallEventKind string
 
 // The kinds of CallEvent; CallEvent lists the fields each one sets.
 const (
-	EventPartial     CallEventKind = "partial"
-	EventUtterance   CallEventKind = "utterance"
-	EventReplyText   CallEventKind = "reply_text"
-	EventReplyAudio  CallEventKind = "reply_audio"
-	EventReplyTool   CallEventKind = "reply_tool"
-	EventReplyResult CallEventKind = "reply_tool_result"
-	EventPause       CallEventKind = "pause"
-	EventResume      CallEventKind = "resume"
-	EventInterrupted CallEventKind = "interrupted"
-	EventTurnEnd     CallEventKind = "turn_end"
-	EventCallError   CallEventKind = "call_error"
+	EventPartial      CallEventKind = "partial"
+	EventUtterance    CallEventKind = "utterance"
+	EventReplyText    CallEventKind = "reply_text"
+	EventReplyAudio   CallEventKind = "reply_audio"
+	EventReplyTool    CallEventKind = "reply_tool"
+	EventReplyResult  CallEventKind = "reply_tool_result"
+	EventPause        CallEventKind = "pause"
+	EventResume       CallEventKind = "resume"
+	EventInterrupted  CallEventKind = "interrupted"
+	EventTurnDecision CallEventKind = "turn_decision"
+	EventTurnEnd      CallEventKind = "turn_end"
+	EventCallError    CallEventKind = "call_error"
 )
 
 // CallEvent is one item of a Call's stream.
@@ -44,6 +45,10 @@ const (
 //   - EventPause: the caller talks over Turn; hold its playback.
 //   - EventResume: it was a backchannel or noise; play Turn on.
 //   - EventInterrupted: Turn was stopped; drop what is not played yet.
+//   - EventTurnDecision: the caller paused after Text; Confidence is the
+//     TurnJudge's estimate that the turn is over, Wait how long the reply
+//     to it is held for more words. EventUtterance follows once the hold
+//     passed in silence and the turn is answered.
 //   - EventTurnEnd: Turn ran to its end; EndReason and Timing are set.
 //   - EventCallError: Err; with Turn set only that turn failed, without the
 //     call ended (Events closes next).
@@ -56,6 +61,8 @@ type CallEvent struct {
 	ToolResult *agent.ToolResult
 	EndReason  agent.EndReason
 	Timing     *TurnTiming
+	Confidence float64
+	Wait       time.Duration
 	Err        error
 }
 
@@ -66,6 +73,8 @@ type TurnTiming struct {
 	FirstText  time.Duration
 	FirstAudio time.Duration
 	Total      time.Duration
+	// Wait is how long the reply was held for more words.
+	Wait time.Duration
 }
 
 // turnResult is what a turn reports to the call's loop.
@@ -80,9 +89,19 @@ type turnResult struct {
 type callTurn struct {
 	call      *Call
 	number    int
-	utterance string // empty for the greeting
+	utterance string // empty for the greeting and prompts
 	started   time.Time
 	cancel    context.CancelFunc
+	booked    bool // the history keeps it: not a prompt
+
+	// owned by the call's loop
+	finishedEstimate float64       // the TurnJudge's estimate
+	estimated        bool          // finishedEstimate is set
+	wait             time.Duration // the hold the estimate gave
+
+	gate     sync.Mutex
+	held     bool        // its events wait for release; guarded by gate
+	buffered []CallEvent // guarded by gate
 
 	speaking   atomic.Bool  // sound was handed out
 	firstText  atomic.Int64 // nanoseconds after started
@@ -103,25 +122,24 @@ type callTurn struct {
 	audioDone   chan struct{}
 }
 
-// run answers messages (or says the greeting when messages is empty) and
-// returns once the last sound was handed out or ctx is over.
-func (t *callTurn) run(ctx context.Context, messages []llm.Message) turnResult {
+// run does the turn's work with its speech open and returns once the last
+// sound was handed out or ctx is over.
+func (t *callTurn) run(ctx context.Context, work func(context.Context) turnResult) turnResult {
 	t.openSpeech(ctx)
 	defer t.closeSpeech()
-	result := turnResult{turn: t, reason: agent.EndReasonStop}
-	if len(messages) == 0 {
-		t.firstText.Store(int64(time.Since(t.started)))
-		t.call.emit(ctx, CallEvent{Kind: EventReplyText, Turn: t.number, Text: t.call.options.Greeting})
-		t.say(ctx, t.call.options.Greeting)
-		result.messages = []llm.Message{{Role: llm.RoleAssistant, Content: t.call.options.Greeting}}
-	} else {
-		result = t.answer(ctx, messages)
-	}
+	result := work(ctx)
 	if result.err == nil {
 		result.err = t.finishSpeech(ctx)
 	}
 	t.finished.Store(int64(time.Since(t.started)))
 	return result
+}
+
+// sayOnly says text without the agent: the greeting or a prompt.
+func (t *callTurn) sayOnly(ctx context.Context, text string) turnResult {
+	t.out(ctx, CallEvent{Kind: EventReplyText, Turn: t.number, Text: text})
+	t.say(ctx, text)
+	return turnResult{turn: t, reason: agent.EndReasonStop, messages: []llm.Message{{Role: llm.RoleAssistant, Content: text}}}
 }
 
 // answer runs the agent and speaks its text sentence by sentence; what the
@@ -163,8 +181,7 @@ func (t *callTurn) take(ctx context.Context, event agent.Event, result *turnResu
 			text = " " + text // the replies before and after a lookup are one text
 		}
 		t.afterTool = false
-		t.firstText.CompareAndSwap(0, int64(time.Since(t.started)))
-		t.call.emit(ctx, CallEvent{Kind: EventReplyText, Turn: t.number, Text: text})
+		t.out(ctx, CallEvent{Kind: EventReplyText, Turn: t.number, Text: text})
 		sentences, rest := splitSentences(t.pending + text)
 		t.pending = rest
 		for _, sentence := range sentences {
@@ -175,9 +192,9 @@ func (t *callTurn) take(ctx context.Context, event agent.Event, result *turnResu
 		t.afterTool = true
 		t.say(ctx, t.pending)
 		t.pending = ""
-		t.call.emit(ctx, CallEvent{Kind: EventReplyTool, Turn: t.number, ToolCall: event.ToolCall})
+		t.out(ctx, CallEvent{Kind: EventReplyTool, Turn: t.number, ToolCall: event.ToolCall})
 	case agent.EventToolResult:
-		t.call.emit(ctx, CallEvent{Kind: EventReplyResult, Turn: t.number, ToolResult: event.ToolResult})
+		t.out(ctx, CallEvent{Kind: EventReplyResult, Turn: t.number, ToolResult: event.ToolResult})
 	case agent.EventError:
 		if result.err == nil {
 			result.err = fmt.Errorf("aikido/voice: call: model: %w", event.Err)
@@ -212,13 +229,57 @@ func (t *callTurn) openSpeech(ctx context.Context) {
 func (t *callTurn) handOutAudio(ctx context.Context) {
 	defer close(t.audioDone)
 	for chunk := range t.speech.Audio() {
+		t.out(ctx, CallEvent{Kind: EventReplyAudio, Turn: t.number, Audio: chunk})
+	}
+}
+
+// out hands an event of the turn to the consumer, or keeps it while the
+// turn is held.
+func (t *callTurn) out(ctx context.Context, event CallEvent) {
+	t.gate.Lock()
+	defer t.gate.Unlock()
+	if t.held {
+		t.buffered = append(t.buffered, event)
+		return
+	}
+	t.deliver(ctx, event)
+}
+
+// deliver emits event and books when the caller got the first text and
+// sound. The caller holds gate.
+func (t *callTurn) deliver(ctx context.Context, event CallEvent) {
+	switch event.Kind {
+	case EventReplyText:
+		t.firstText.CompareAndSwap(0, int64(time.Since(t.started)))
+	case EventReplyAudio:
 		if t.firstAudio.CompareAndSwap(0, int64(time.Since(t.started))) {
 			t.speaking.Store(true)
 		}
-		t.audioBytes.Add(int64(len(chunk)))
-		t.call.emit(ctx, CallEvent{Kind: EventReplyAudio, Turn: t.number, Audio: chunk})
+		t.audioBytes.Add(int64(len(event.Audio)))
+	default:
 	}
+	t.call.emit(ctx, event)
 }
+
+// release hands out what the turn kept while it was held, and the rest as it
+// comes.
+func (t *callTurn) release(ctx context.Context) {
+	t.gate.Lock()
+	defer t.gate.Unlock()
+	t.held = false
+	for _, event := range t.buffered {
+		t.deliver(ctx, event)
+	}
+	t.buffered = nil
+}
+
+func (t *callTurn) isHeld() bool {
+	t.gate.Lock()
+	defer t.gate.Unlock()
+	return t.held
+}
+
+func (t *callTurn) judged() bool { return t.estimated }
 
 // say hands text to the speech once it is open.
 func (t *callTurn) say(ctx context.Context, text string) {
@@ -322,5 +383,6 @@ func (t *callTurn) timing() TurnTiming {
 		FirstText:  time.Duration(t.firstText.Load()),
 		FirstAudio: time.Duration(t.firstAudio.Load()),
 		Total:      time.Duration(t.finished.Load()),
+		Wait:       t.wait,
 	}
 }

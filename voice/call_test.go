@@ -134,6 +134,16 @@ func (f *fakeLiveSpeaker) SpeakLive(context.Context, llm.LiveSpeechRequest) (llm
 	return speech, nil
 }
 
+// fakeJudge knows the estimate of some utterances; any other is 0.99.
+type fakeJudge map[string]float64
+
+func (f fakeJudge) Finished(_ context.Context, utterance, _ string) (float64, error) {
+	if finished, ok := f[utterance]; ok {
+		return finished, nil
+	}
+	return 0.99, nil
+}
+
 // callFixture is a call on fakes; the model plays turns.
 type callFixture struct {
 	t             *testing.T
@@ -155,10 +165,12 @@ func startCall(t *testing.T, speaker *fakeLiveSpeaker, configure func(*CallOptio
 	}
 	transcription := &fakeTranscription{transcripts: make(chan llm.LiveTranscript, 16)}
 	options := &CallOptions{
-		Transcriber: &fakeTranscriber{transcription: transcription},
-		Speaker:     speaker,
-		Speech:      llm.LiveSpeechRequest{Voice: "voice"},
-		Runner:      session,
+		Transcriber:     &fakeTranscriber{transcription: transcription},
+		Speaker:         speaker,
+		Speech:          llm.LiveSpeechRequest{Voice: "voice"},
+		Runner:          session,
+		TurnJudge:       fakeJudge{},
+		MaximumTurnWait: 300 * time.Millisecond,
 	}
 	if configure != nil {
 		configure(options)
@@ -262,20 +274,20 @@ func TestCall_RealWordsOverAReplyStopIt(t *testing.T) {
 		replyTurn(0, "The weather today is sunny and warm. ", "Tomorrow it will rain."),
 		replyTurn(0, "Sure, I stop."))
 
-	fixture.transcription.commit("Tell me the weather")
+	fixture.transcription.commit("Tell me the weather.")
 	fixture.await(EventReplyAudio, 1)
 	fixture.transcription.partial("mhm")
 	fixture.await(EventPause, 1)
-	fixture.transcription.partial("mhm wait stop")
+	fixture.transcription.partial("mhm wait stop now")
 	fixture.await(EventInterrupted, 1)
-	fixture.transcription.commit("mhm wait stop")
+	fixture.transcription.commit("mhm wait stop now.")
 	utterance, _ := fixture.await(EventUtterance, 2)
-	if utterance.Text != "mhm wait stop" {
+	if utterance.Text != "mhm wait stop now." {
 		t.Fatalf("utterance %q", utterance.Text)
 	}
 	fixture.await(EventReplyAudio, 2)
 	history := fixture.call.History()
-	if len(history) < 2 || history[0].Content != "Tell me the weather" || !strings.HasSuffix(history[1].Content, interruptedMarker) {
+	if len(history) < 2 || history[0].Content != "Tell me the weather." || !strings.HasSuffix(history[1].Content, interruptedMarker) {
 		t.Fatalf("history %+v", history)
 	}
 }

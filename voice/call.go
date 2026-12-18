@@ -16,10 +16,20 @@ import (
 const (
 	// DefaultInterruptWords is how many words that are not backchannels the
 	// caller says over a reply before the reply stops.
-	DefaultInterruptWords = 2
+	DefaultInterruptWords = 3
 	// DefaultResumeAfter is how long a reply stays paused after the caller's
 	// last word before it goes on: a cough, a word lost in the noise.
 	DefaultResumeAfter = 1200 * time.Millisecond
+	// DefaultMaximumTurnWait is how long a reply is held after a pause the
+	// TurnJudge is sure is not the end of the turn.
+	DefaultMaximumTurnWait = 2500 * time.Millisecond
+	// DefaultCheckInBelow is the TurnJudge estimate under which the call
+	// asks whether the caller is done instead of answering.
+	DefaultCheckInBelow = 0.25
+	// DefaultCheckInPrompt and DefaultGoAheadPrompt are said when the call
+	// is unsure whether the caller is done, and when the caller is not.
+	DefaultCheckInPrompt = "Are you done?"
+	DefaultGoAheadPrompt = "Okay, go ahead."
 	// DefaultSpeechSampleRate is the rate the playback estimate assumes when
 	// CallOptions.Speech names none.
 	DefaultSpeechSampleRate = 24000
@@ -41,9 +51,9 @@ type MessageRunner interface {
 // required, and Speech.Voice for most speakers.
 type CallOptions struct {
 	// Transcriber hears the caller. Transcription is its request: a
-	// CommitVoiceActivity or CommitTurnPrediction strategy ends the caller's
-	// turn on its own; with CommitManual the caller ends it with
-	// Call.Commit.
+	// CommitVoiceActivity or CommitTurnPrediction strategy ends a stretch of
+	// speech on a pause, with CommitManual Call.Commit does. A pause is not
+	// yet the end of the caller's turn: TurnJudge decides that.
 	Transcriber   llm.LiveTranscriber
 	Transcription llm.LiveTranscriptionRequest
 	// Speaker says the replies, Speech is its request.
@@ -56,8 +66,25 @@ type CallOptions struct {
 	History []llm.Message
 	// Greeting is said when the call starts; empty says nothing.
 	Greeting string
+
+	// TurnJudge estimates after each pause whether the caller finished; nil
+	// is TextTurnJudge. NewDecisionTurnJudge asks a decision model.
+	TurnJudge TurnJudge
+	// MaximumTurnWait is how long the reply is held after a pause judged
+	// surely unfinished; the hold shrinks with the square of the estimate
+	// (an estimate of 0.7 holds 9 % of it). Zero is DefaultMaximumTurnWait.
+	MaximumTurnWait time.Duration
+	// CheckInBelow is the estimate under which the call, after the hold
+	// passed in silence, asks CheckInPrompt instead of answering. Zero is
+	// DefaultCheckInBelow, negative never asks.
+	CheckInBelow float64
+	// CheckInPrompt asks whether the caller is done; GoAheadPrompt answers a
+	// "no". Empty are the English defaults.
+	CheckInPrompt string
+	GoAheadPrompt string
+
 	// InterruptWords is how many words that are not backchannels stop a
-	// running reply; zero is DefaultInterruptWords.
+	// reply the caller hears; zero is DefaultInterruptWords.
 	InterruptWords int
 	// Backchannels are the words that never stop a reply ("mhm", "okay",
 	// "genau"); nil is DefaultBackchannels. Words are compared lower case,
@@ -69,12 +96,18 @@ type CallOptions struct {
 }
 
 // Call is one hands-free conversation: the caller's audio goes in with
-// Write, everything that happens comes out of Events. The caller's turn ends
-// when the transcriber commits it, a reply starts at once and is spoken while
-// the model writes it. When the caller talks over a reply, the reply pauses
-// (EventPause); a backchannel or silence lets it go on (EventResume), real
-// words stop it (EventInterrupted) and the caller's words become the next
-// turn.
+// Write, everything that happens comes out of Events.
+//
+// When the caller pauses, the TurnJudge estimates whether they finished, and
+// the reply starts at once but is held: nothing of it reaches Events until
+// the hold, which is the longer the less sure the judge is, passed in
+// silence. Words before that join the turn and the held reply is dropped
+// unheard. When the judge stays unsure, the call asks CheckInPrompt; a yes
+// gets the answer, a no gets GoAheadPrompt and the turn stays open.
+//
+// When the caller talks over a reply they hear, it pauses (EventPause); a
+// backchannel or silence lets it go on (EventResume), real words stop it
+// (EventInterrupted) and the caller's words begin the next turn.
 //
 // Events of a turn carry its number. A client that plays the audio drops
 // what it holds of a turn on EventInterrupted and ignores late audio of that
@@ -85,6 +118,7 @@ type Call struct {
 	transcription llm.LiveTranscription
 	events        chan CallEvent
 	turnsDone     chan turnResult
+	judged        chan judgement
 	cancel        context.CancelFunc
 	finished      chan struct{}
 	turns         sync.WaitGroup
@@ -94,12 +128,15 @@ type Call struct {
 
 	// owned by the loop goroutine
 	current          *callTurn
+	heldResult       *turnResult   // the end of a reply that ran out while still held
 	audible          *audibleReply // a reply that is fully sent but still plays
 	lastTurn         int
-	pendingUtterance string // words of an interrupted turn that got no answer yet
+	pendingUtterance string // the caller's words that got no answer yet
+	checkingIn       bool   // CheckInPrompt was asked: the next words answer it
 	paused           bool
 	pausedAt         time.Time
 	resumeTimer      *time.Timer
+	holdTimer        *time.Timer
 }
 
 // audibleReply is a reply whose sound was all handed out while the client
@@ -108,6 +145,12 @@ type Call struct {
 type audibleReply struct {
 	turn     *callTurn
 	messages []llm.Message
+}
+
+// judgement is a TurnJudge's estimate for a held turn.
+type judgement struct {
+	turn     *callTurn
+	finished float64
 }
 
 // StartCall opens the transcription and starts the call. Cancelling ctx or
@@ -120,9 +163,11 @@ func StartCall(ctx context.Context, options *CallOptions) (*Call, error) {
 		options:      withCallDefaults(*options),
 		events:       make(chan CallEvent, eventBufferSize*8),
 		turnsDone:    make(chan turnResult, 1),
+		judged:       make(chan judgement, 1),
 		finished:     make(chan struct{}),
 		history:      slices.Clone(options.History),
 		resumeTimer:  stoppedTimer(),
+		holdTimer:    stoppedTimer(),
 		backchannels: map[string]bool{},
 	}
 	for _, word := range call.options.Backchannels {
@@ -145,8 +190,8 @@ func validateCallOptions(options *CallOptions) error {
 		return fmt.Errorf("aikido/voice: nil CallOptions: %w", llm.ErrInvalidRequest)
 	case options.Transcriber == nil, options.Speaker == nil, options.Runner == nil:
 		return fmt.Errorf("aikido/voice: CallOptions needs Transcriber, Speaker and Runner: %w", llm.ErrInvalidRequest)
-	case options.InterruptWords < 0, options.ResumeAfter < 0:
-		return fmt.Errorf("aikido/voice: negative InterruptWords or ResumeAfter: %w", llm.ErrInvalidRequest)
+	case options.InterruptWords < 0, options.ResumeAfter < 0, options.MaximumTurnWait < 0:
+		return fmt.Errorf("aikido/voice: negative InterruptWords, ResumeAfter or MaximumTurnWait: %w", llm.ErrInvalidRequest)
 	}
 	return nil
 }
@@ -160,6 +205,21 @@ func withCallDefaults(options CallOptions) CallOptions {
 	}
 	if options.Backchannels == nil {
 		options.Backchannels = DefaultBackchannels
+	}
+	if options.TurnJudge == nil {
+		options.TurnJudge = TextTurnJudge
+	}
+	if options.MaximumTurnWait == 0 {
+		options.MaximumTurnWait = DefaultMaximumTurnWait
+	}
+	if options.CheckInBelow == 0 {
+		options.CheckInBelow = DefaultCheckInBelow
+	}
+	if options.CheckInPrompt == "" {
+		options.CheckInPrompt = DefaultCheckInPrompt
+	}
+	if options.GoAheadPrompt == "" {
+		options.GoAheadPrompt = DefaultGoAheadPrompt
 	}
 	return options
 }
@@ -176,7 +236,8 @@ func (c *Call) Write(audio []byte) error {
 	return c.transcription.Write(audio)
 }
 
-// Commit ends the caller's turn now; needed only with CommitManual.
+// Commit ends the caller's stretch of speech now; needed only with
+// CommitManual.
 func (c *Call) Commit() error {
 	return c.transcription.Commit()
 }
@@ -186,7 +247,8 @@ func (c *Call) Commit() error {
 func (c *Call) Events() <-chan CallEvent { return c.events }
 
 // History is a copy of the conversation so far: the answered turns whole,
-// tool calls included, and interrupted replies up to where they were cut.
+// tool calls included, and interrupted replies up to where they were heard.
+// Check-in prompts are not part of it.
 func (c *Call) History() []llm.Message {
 	c.historyMutex.Lock()
 	defer c.historyMutex.Unlock()
@@ -201,12 +263,12 @@ func (c *Call) Close() error {
 	return nil
 }
 
-// loop is the call's one goroutine for its state; turns run beside it and
-// report back on turnsDone.
+// loop is the call's one goroutine for its state; turns and judgements run
+// beside it and report back.
 func (c *Call) loop(ctx context.Context) {
 	defer c.shutDown()
 	if c.options.Greeting != "" {
-		c.startTurn(ctx, "")
+		c.startSpokenTurn(ctx, c.options.Greeting, true)
 	}
 	transcripts := c.transcription.Transcripts()
 	for {
@@ -223,6 +285,10 @@ func (c *Call) loop(ctx context.Context) {
 			c.hear(ctx, transcript)
 		case result := <-c.turnsDone:
 			c.finishTurn(ctx, result)
+		case verdict := <-c.judged:
+			c.decide(ctx, verdict)
+		case <-c.holdTimer.C:
+			c.endHold(ctx)
 		case <-c.resumeTimer.C:
 			c.resume(ctx)
 		}
@@ -240,6 +306,7 @@ func (c *Call) shutDown() {
 	}
 	_ = c.transcription.Close()
 	c.resumeTimer.Stop()
+	c.holdTimer.Stop()
 	close(c.events)
 	close(c.finished)
 }
@@ -248,17 +315,177 @@ func (c *Call) shutDown() {
 func (c *Call) hear(ctx context.Context, transcript llm.LiveTranscript) {
 	switch transcript.Kind {
 	case llm.LiveTranscriptPartial:
-		c.emit(ctx, CallEvent{Kind: EventPartial, Text: transcript.Text})
+		c.emit(ctx, CallEvent{Kind: EventPartial, Text: joinUtterances(c.openUtterance(), transcript.Text)})
+		if c.held() != nil {
+			// the caller goes on: hold the reply until the words are committed
+			c.holdTimer.Reset(c.options.MaximumTurnWait)
+			return
+		}
 		c.hearOverReply(ctx, transcript.Text)
 	case llm.LiveTranscriptCommitted:
-		c.hearUtterance(ctx, transcript.Text)
+		c.hearStretch(ctx, transcript.Text)
 	default:
 	}
 }
 
-// replyInEar is the reply the caller can talk over: the running one, or a
-// sent one whose sound still plays. A sent reply whose sound ran out is
-// booked here.
+// openUtterance is what the caller said in this turn before the stretch
+// being transcribed now.
+func (c *Call) openUtterance() string {
+	if turn := c.held(); turn != nil {
+		return turn.utterance
+	}
+	return c.pendingUtterance
+}
+
+// held is the reply that waits for the end of the caller's turn, if any.
+func (c *Call) held() *callTurn {
+	if c.current != nil && c.current.isHeld() {
+		return c.current
+	}
+	return nil
+}
+
+// hearStretch handles a committed stretch of the caller's speech: the answer
+// to a check-in, more words of a held turn, words over a reply they hear, or
+// the start of a turn.
+func (c *Call) hearStretch(ctx context.Context, text string) {
+	if countAllWords(text) == 0 {
+		return
+	}
+	if c.checkingIn {
+		c.answerCheckIn(ctx, text)
+		return
+	}
+	now := time.Now()
+	if turn := c.held(); turn != nil {
+		c.dropHeld()
+		c.pendingUtterance = turn.utterance
+	} else if c.replyInEar(now) != nil {
+		if countWords(text, c.backchannels) == 0 {
+			c.resume(ctx)
+			return
+		}
+		c.interrupt(ctx, now)
+	}
+	utterance := joinUtterances(c.pendingUtterance, text)
+	c.pendingUtterance = ""
+	c.startHeldTurn(ctx, utterance)
+}
+
+// answerCheckIn reads the caller's answer to CheckInPrompt.
+func (c *Call) answerCheckIn(ctx context.Context, text string) {
+	c.checkingIn = false
+	if turn := c.current; turn != nil {
+		c.stopQuietly(turn) // the prompt need not finish
+	}
+	c.audible = nil
+	switch classifyCheckInAnswer(text) {
+	case checkInDone:
+		utterance := c.pendingUtterance
+		c.pendingUtterance = ""
+		c.startTurn(ctx, utterance, false)
+	case checkInMore:
+		c.startSpokenTurn(ctx, c.options.GoAheadPrompt, false)
+	case checkInOther:
+		utterance := joinUtterances(c.pendingUtterance, text)
+		c.pendingUtterance = ""
+		c.startHeldTurn(ctx, utterance)
+	}
+}
+
+// startHeldTurn starts the reply to utterance held, and asks the TurnJudge
+// how long to hold it.
+func (c *Call) startHeldTurn(ctx context.Context, utterance string) {
+	turn := c.startTurn(ctx, utterance, true)
+	lastReply := c.lastReply()
+	judge := c.options.TurnJudge
+	c.turns.Go(func() {
+		judgeContext, cancel := context.WithTimeout(ctx, turnJudgeTimeout)
+		defer cancel()
+		finished, err := judge.Finished(judgeContext, utterance, lastReply)
+		if err != nil {
+			finished, _ = TextTurnJudge.Finished(ctx, utterance, lastReply)
+		}
+		select {
+		case c.judged <- judgement{turn: turn, finished: finished}:
+		case <-ctx.Done():
+		}
+	})
+}
+
+// decide sets the hold of a judged turn: from the end of the stretch, the
+// longer the less likely the turn is over.
+func (c *Call) decide(ctx context.Context, verdict judgement) {
+	if c.held() != verdict.turn {
+		return // dropped or released meanwhile
+	}
+	verdict.turn.finishedEstimate = verdict.finished
+	verdict.turn.estimated = true
+	wait := turnWait(verdict.finished, c.options.MaximumTurnWait)
+	verdict.turn.wait = wait
+	c.emit(ctx, CallEvent{Kind: EventTurnDecision, Turn: verdict.turn.number, Text: verdict.turn.utterance, Confidence: verdict.finished, Wait: wait})
+	c.holdTimer.Reset(max(0, wait-time.Since(verdict.turn.started)))
+}
+
+// endHold ends the hold of the held turn after silence: it is answered, or,
+// when the judge was unsure it is over, the caller is asked.
+func (c *Call) endHold(ctx context.Context) {
+	turn := c.held()
+	if turn == nil {
+		return
+	}
+	if !turn.judged() {
+		c.holdTimer.Reset(c.options.MaximumTurnWait) // no estimate yet; decide resets the hold
+		return
+	}
+	if c.options.CheckInBelow > 0 && turn.finishedEstimate < c.options.CheckInBelow {
+		c.dropHeld()
+		c.pendingUtterance = turn.utterance
+		c.checkingIn = true
+		c.startSpokenTurn(ctx, c.options.CheckInPrompt, false)
+		return
+	}
+	c.emit(ctx, CallEvent{Kind: EventUtterance, Turn: turn.number, Text: turn.utterance})
+	turn.release(ctx)
+	if c.heldResult != nil && c.heldResult.turn == turn {
+		result := *c.heldResult
+		c.heldResult = nil
+		c.finishTurn(ctx, result)
+	}
+}
+
+// dropHeld stops the held reply unheard.
+func (c *Call) dropHeld() {
+	c.holdTimer.Stop()
+	c.heldResult = nil
+	c.stopQuietly(c.current)
+}
+
+// stopQuietly stops turn without an event: nothing of it was heard, or it
+// was a prompt.
+func (c *Call) stopQuietly(turn *callTurn) {
+	turn.cancel()
+	if c.current == turn {
+		c.current = nil
+	}
+	c.paused = false
+	c.resumeTimer.Stop()
+}
+
+func (c *Call) lastReply() string {
+	c.historyMutex.Lock()
+	defer c.historyMutex.Unlock()
+	for index := len(c.history) - 1; index >= 0; index-- {
+		if c.history[index].Role == llm.RoleAssistant && c.history[index].Content != "" {
+			return c.history[index].Content
+		}
+	}
+	return ""
+}
+
+// replyInEar is the reply the caller can talk over: the running one they
+// hear, or a sent one whose sound still plays. A sent reply whose sound ran
+// out is booked here.
 func (c *Call) replyInEar(now time.Time) *callTurn {
 	if c.current != nil {
 		return c.current
@@ -274,7 +501,9 @@ func (c *Call) replyInEar(now time.Time) *callTurn {
 }
 
 func (c *Call) bookAudible() {
-	c.appendHistory(c.audible.turn.utterance, c.audible.messages)
+	if c.audible.turn.booked {
+		c.appendHistory(c.audible.turn.utterance, c.audible.messages)
+	}
 	c.audible = nil
 }
 
@@ -304,25 +533,6 @@ func (c *Call) hearOverReply(ctx context.Context, text string) {
 	if countWords(text, c.backchannels) >= c.options.InterruptWords {
 		c.interrupt(ctx, now)
 	}
-}
-
-// hearUtterance handles a committed turn of the caller: a backchannel lets a
-// reply in the caller's ear go on, anything else stops it and is answered.
-func (c *Call) hearUtterance(ctx context.Context, text string) {
-	if countAllWords(text) == 0 {
-		return
-	}
-	now := time.Now()
-	if c.replyInEar(now) != nil {
-		if countWords(text, c.backchannels) == 0 {
-			c.resume(ctx)
-			return
-		}
-		c.interrupt(ctx, now)
-	}
-	utterance := joinUtterances(c.pendingUtterance, text)
-	c.pendingUtterance = ""
-	c.startTurn(ctx, utterance)
 }
 
 // resume lets a paused reply go on.
@@ -355,8 +565,10 @@ func (c *Call) interrupt(ctx context.Context, now time.Time) {
 		audible := c.audible
 		c.audible = nil
 		c.emit(ctx, CallEvent{Kind: EventInterrupted, Turn: audible.turn.number})
-		heard := audible.turn.heardText(now, c.sampleRate())
-		c.appendHistory(audible.turn.utterance, []llm.Message{{Role: llm.RoleAssistant, Content: heard + interruptedMarker}})
+		if audible.turn.booked {
+			heard := audible.turn.heardText(now, c.sampleRate())
+			c.appendHistory(audible.turn.utterance, []llm.Message{{Role: llm.RoleAssistant, Content: heard + interruptedMarker}})
+		}
 		return
 	}
 	turn := c.current
@@ -364,26 +576,50 @@ func (c *Call) interrupt(ctx context.Context, now time.Time) {
 	turn.cancel()
 	c.emit(ctx, CallEvent{Kind: EventInterrupted, Turn: turn.number})
 	spoken := turn.spokenText()
-	if spoken == "" {
+	switch {
+	case !turn.booked:
+	case spoken == "":
 		c.pendingUtterance = joinUtterances(c.pendingUtterance, turn.utterance)
-		return
+	default:
+		c.appendHistory(turn.utterance, []llm.Message{{Role: llm.RoleAssistant, Content: spoken + interruptedMarker}})
 	}
-	c.appendHistory(turn.utterance, []llm.Message{{Role: llm.RoleAssistant, Content: spoken + interruptedMarker}})
 }
 
-// startTurn answers utterance, or says the greeting when it is empty.
-func (c *Call) startTurn(ctx context.Context, utterance string) {
+// startTurn answers utterance; held, nothing of it reaches Events before
+// release.
+func (c *Call) startTurn(ctx context.Context, utterance string, held bool) *callTurn {
+	turn, turnContext := c.newTurn(ctx, held)
+	turn.utterance = utterance
+	turn.booked = true
+	if !held {
+		c.emit(ctx, CallEvent{Kind: EventUtterance, Turn: turn.number, Text: utterance})
+	}
+	messages := append(c.History(), llm.Message{Role: llm.RoleUser, Content: utterance})
+	c.run(ctx, turnContext, turn, func(runContext context.Context) turnResult { return turn.answer(runContext, messages) })
+	return turn
+}
+
+// startSpokenTurn says text: the greeting (booked in the history) or a
+// prompt (not booked).
+func (c *Call) startSpokenTurn(ctx context.Context, text string, booked bool) {
+	turn, turnContext := c.newTurn(ctx, false)
+	turn.booked = booked
+	c.run(ctx, turnContext, turn, func(runContext context.Context) turnResult { return turn.sayOnly(runContext, text) })
+}
+
+// newTurn makes the next turn current; its context ends with the turn.
+func (c *Call) newTurn(ctx context.Context, held bool) (*callTurn, context.Context) {
 	c.lastTurn++
 	turnContext, cancel := context.WithCancel(ctx)
-	turn := &callTurn{call: c, number: c.lastTurn, utterance: utterance, started: time.Now(), cancel: cancel}
+	turn := &callTurn{call: c, number: c.lastTurn, started: time.Now(), cancel: cancel, held: held}
 	c.current = turn
-	var messages []llm.Message
-	if utterance != "" {
-		c.emit(ctx, CallEvent{Kind: EventUtterance, Turn: turn.number, Text: utterance})
-		messages = append(c.History(), llm.Message{Role: llm.RoleUser, Content: utterance})
-	}
+	return turn, turnContext
+}
+
+// run runs a turn's work beside the loop and reports its end.
+func (c *Call) run(ctx, turnContext context.Context, turn *callTurn, work func(context.Context) turnResult) {
 	c.turns.Go(func() {
-		result := turn.run(turnContext, messages)
+		result := turn.run(turnContext, work)
 		select {
 		case c.turnsDone <- result:
 		case <-ctx.Done():
@@ -392,12 +628,18 @@ func (c *Call) startTurn(ctx context.Context, utterance string) {
 }
 
 // finishTurn books a turn that ran to its end; an interrupted one was booked
-// by interrupt.
+// by interrupt, a dropped one is not booked. A held turn ends after its
+// release.
 func (c *Call) finishTurn(ctx context.Context, result turnResult) {
-	result.turn.cancel()
 	if c.current != result.turn {
+		result.turn.cancel()
 		return
 	}
+	if result.turn.isHeld() {
+		c.heldResult = &result
+		return
+	}
+	result.turn.cancel()
 	c.current = nil
 	switch {
 	case result.err == nil && result.turn.speaking.Load() && (c.paused || time.Now().Before(result.turn.playbackEnd(c.sampleRate()))):
@@ -405,12 +647,15 @@ func (c *Call) finishTurn(ctx context.Context, result turnResult) {
 	case result.err == nil:
 		c.paused = false
 		c.resumeTimer.Stop()
-		c.appendHistory(result.turn.utterance, result.messages)
+		if result.turn.booked {
+			c.appendHistory(result.turn.utterance, result.messages)
+		}
 	default:
 		c.paused = false
 		c.resumeTimer.Stop()
 		c.emit(ctx, CallEvent{Kind: EventCallError, Turn: result.turn.number, Err: result.err})
 	}
+	result.turn.finished.Store(int64(time.Since(result.turn.started))) // a held turn ends at its release, not its work
 	timing := result.turn.timing()
 	c.emit(ctx, CallEvent{Kind: EventTurnEnd, Turn: result.turn.number, EndReason: result.reason, Timing: &timing})
 }

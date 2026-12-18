@@ -1118,3 +1118,16 @@ metrics.
 **Decision.** Two optional capabilities in `llm`, `LiveTranscriber` and `LiveSpeaker`, with a session interface each (`LiveTranscription`, `LiveSpeech`): PCM only, channels for results, `Err` after the channel closed, `Close` to stop at once. `llm/elevenlabs` implements both on gorilla/websocket, one socket per transcription and per speech, base URL settable for fakes. `voice.Call` builds a hands-free conversation on them and an agent: one loop goroutine owns the state, each turn runs beside it, the call keeps its own history and runs the agent with `RunWithMessages`, so an interrupted reply can be booked as far as it was spoken (aikido's History keeps no cancelled run). Barge-in is decided on the transcript, not on audio energy: a partial pauses, words that are not backchannels stop, a committed backchannel or silence resumes. Events are typed and transport-free; a server maps them to its socket.
 
 **Consequences.** aikido gains a dependency on gorilla/websocket. The barge-in quality rests on the client's echo cancellation. A long tool call is visible as `EventReplyTool`, the seam where a later narrator can keep the caller company. The backchannel list is English and German; other languages pass their own.
+
+---
+
+## ADR-050 - A pause is not the end of a turn: a judged, held reply and a check-in
+
+**Date:** 18.12.2026
+**Status:** Accepted (amends ADR-049)
+
+**Context.** v1.3.0 answered every committed stretch of speech. A live call recorded on 18.12.2026 showed the caller's thinking pauses (1.3 to 1.7 s) end the turn every time: the transcriber's silence fallback (0.7 s) commits long before its turn prediction, the agent answered fragments such as "dass du mir", and 7 of 10 replies were talked over. The same recording with the Claude app: replies 0.8 to 1.7 s after the caller's last word (median 0.96 s), and a 2.2 s pause in an unfinished sentence was waited out.
+
+**Decision.** A commit ends a stretch, a `TurnJudge` decides the turn. The reply starts at the commit but is held (its events buffered, its speech synthesized) for `MaximumTurnWait * (1 - p)²`, p being the judge's estimate that the turn is over; words in the hold drop it unheard and join the turn. The decision judge asks a decision model one yes/no question with the caller's words and the agent's last reply (Jev 1.16: 0.15 to 0.27 s, the recording's fragments 0.01 to 0.08, whole sentences 0.95 to 0.99). A judge that fails or takes over 1.5 s falls back to a text heuristic. Below `CheckInBelow` the call asks whether the caller is done instead of guessing; the answer is read by word lists (yes, no/wait, or more words of the turn). Barge-in over an audible reply needs three words instead of two. Released as a patch: it fixes the turn taking of `voice.Call`; the added options and events are additive.
+
+**Consequences.** A finished turn costs the judge's latency only where it exceeds the hold, and the model's latency runs inside the hold. A call makes one decision call per pause. Prompts (check-in, go-ahead) are not part of the history. The hold is measured from the commit, so `TurnTiming` includes it and reports it as `Wait`.
