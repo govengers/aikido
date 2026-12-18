@@ -1118,3 +1118,22 @@ metrics.
 **Decision.** Two optional capabilities in `llm`, `LiveTranscriber` and `LiveSpeaker`, with a session interface each (`LiveTranscription`, `LiveSpeech`): PCM only, channels for results, `Err` after the channel closed, `Close` to stop at once. `llm/elevenlabs` implements both on gorilla/websocket, one socket per transcription and per speech, base URL settable for fakes. `voice.Call` builds a hands-free conversation on them and an agent: one loop goroutine owns the state, each turn runs beside it, the call keeps its own history and runs the agent with `RunWithMessages`, so an interrupted reply can be booked as far as it was spoken (aikido's History keeps no cancelled run). Barge-in is decided on the transcript, not on audio energy: a partial pauses, words that are not backchannels stop, a committed backchannel or silence resumes. Events are typed and transport-free; a server maps them to its socket.
 
 **Consequences.** aikido gains a dependency on gorilla/websocket. The barge-in quality rests on the client's echo cancellation. A long tool call is visible as `EventReplyTool`, the seam where a later narrator can keep the caller company. The backchannel list is English and German; other languages pass their own.
+
+---
+
+## ADR-050 - A pause is not the end of a turn: a judged, held reply and a check-in
+
+**Date:** 18.12.2026
+**Status:** Accepted (amends ADR-049)
+
+**Context.** v1.3.0 answered every committed stretch of speech. A live call recorded on 18.12.2026 showed the caller's thinking pauses (1.3 to 1.7 s) end the turn every time: the transcriber's silence fallback (0.7 s) commits long before its turn prediction, the agent answered fragments such as "dass du mir", and 7 of 10 replies were talked over. The same kind of recording with the Claude app: replies 0.8 to 1.7 s after the caller's last word (median 0.96 s), and a 2.2 s pause in an unfinished sentence was waited out.
+
+**Decision.**
+- A commit ends a stretch, the call decides the turn. The reply starts at the commit but is held (its events buffered, its speech synthesized) for `MaximumTurnWait` (3 s) times (1 - p); words in the hold drop it unheard and join the turn, and speech energy in the caller's audio extends the hold at once (the transcriber's first partial comes 0.3 to 0.5 s after the voice).
+- p comes from a `TurnJudge` on the words and, with turn prediction, the transcriber's estimate from the sound: p = words * (0.5 + 0.5 * sound). The decision judge asks a decision model one yes/no question with the caller's words and the agent's last reply (Jev 1.16, 0.15 to 0.27 s); a judge that fails or takes over 1.5 s falls back to a text heuristic. On the recorded voice the words alone took grammatically complete clauses the caller went on after for ends (0.64, 0.77), the sound did not (0.06, 0.39); unfinished stretches scored 0.00 to 0.07 from the sound, ends of turns 0.48 to 0.91.
+- Stretches are joined without the transcriber's full stop or ellipsis at the pause and without the capital it started the next one with: with them a decision model judges the joined turn as broken text (0.11 instead of 0.78). The judge also never sees the transcriber's final full stop (an unfinished clause: 0.54 with it, 0.04 without).
+- Below `CheckInBelow` (0.25) the call asks whether the caller is done once the hold passed in silence; the answer is read by word lists: yes answers the turn, no/wait says `GoAheadPrompt` and keeps it open, more words continue it.
+- Barge-in over an audible reply needs three words instead of two.
+- Released as a patch: it fixes the turn taking of `voice.Call`; the added options and events are additive.
+
+**Consequences.** Verified with the caller's own recorded voice: a 30 s turn with six pauses up to 2.2 s is answered once, at its end; a finished question is answered 0.3 to 0.8 s after the commit, and when the hold exceeds the model's latency the answer plays the moment the hold ends. A call makes one decision call per pause. Prompts (check-in, go-ahead) are not part of the history. The hold is measured from the commit, so `TurnTiming` includes it and reports it as `Wait`. The weights and the 3 s are tuned on one speaker in German; `EventTurnDecision` carries both estimates for tuning.
