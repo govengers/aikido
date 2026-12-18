@@ -107,6 +107,8 @@ func (t *callTurn) run(ctx context.Context, messages []llm.Message) turnResult {
 	defer t.closeSpeech()
 	result := turnResult{turn: t, reason: agent.EndReasonStop}
 	if len(messages) == 0 {
+		t.firstText.Store(int64(time.Since(t.started)))
+		t.call.emit(ctx, CallEvent{Kind: EventReplyText, Turn: t.number, Text: t.call.options.Greeting})
 		t.say(ctx, t.call.options.Greeting)
 		result.messages = []llm.Message{{Role: llm.RoleAssistant, Content: t.call.options.Greeting}}
 	} else {

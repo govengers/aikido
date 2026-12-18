@@ -218,7 +218,8 @@ func TestCall_GreetsThenAnswersWithTextAndSound(t *testing.T) {
 		replyTurn(0, "It is noon in Berlin. ", "Anything else?"))
 
 	greetingEnd, greeting := fixture.await(EventTurnEnd, 1)
-	if greetingEnd.EndReason != agent.EndReasonStop || !hasAudio(greeting, 1, "pcm:Hello, how can I help?") {
+	if greetingEnd.EndReason != agent.EndReasonStop || !hasAudio(greeting, 1, "pcm:Hello, how can I help?") ||
+		greeting[0].Kind != EventReplyText || greeting[0].Text != "Hello, how can I help?" {
 		t.Fatalf("greeting: %+v %v", greetingEnd, callKinds(greeting))
 	}
 	if err := fixture.call.Write([]byte{1, 2}); err != nil {
