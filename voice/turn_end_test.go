@@ -2,7 +2,9 @@ package voice
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -109,6 +111,48 @@ func TestCall_MoreWordsAnswerTheCheckInAsPartOfTheTurn(t *testing.T) {
 	}
 }
 
+func TestCall_SpeechInTheHoldKeepsTheReplyBack(t *testing.T) {
+	fixture := startCall(t, &fakeLiveSpeaker{}, func(options *CallOptions) {
+		options.TurnJudge = fakeJudge{"und dann": 0.5}
+		options.MaximumTurnWait = 400 * time.Millisecond // a hold of 100 ms at 0.5
+	}, replyTurn(0, "Never heard."), replyTurn(0, "Gut."))
+
+	fixture.transcription.commit("und dann")
+	fixture.await(EventTurnDecision, 1)
+	fixture.awaitModelCalls(1)
+	loud := pcmFrame(1600, 16384) // -6 dBFS: speech
+	quiet := make([]byte, 3200)
+	_ = fixture.call.Write(quiet)
+	_ = fixture.call.Write(loud)
+	time.Sleep(250 * time.Millisecond) // past the 100 ms hold: speech extended it
+	fixture.transcription.commit("ging es weiter.")
+	utterance, skipped := fixture.await(EventUtterance, 2)
+	if utterance.Text != "und dann ging es weiter." {
+		t.Fatalf("utterance %q, before: %v", utterance.Text, callKinds(skipped))
+	}
+}
+
+func TestVoiceActivity(t *testing.T) {
+	activity := &voiceActivity{}
+	quiet, loud := pcmFrame(160, 64), pcmFrame(160, 8192) // -54 and -12 dBFS
+	if activity.speech(quiet) || !activity.speech(loud) || activity.speech(nil) {
+		t.Fatal("quiet is speech or loud is not")
+	}
+}
+
+// pcmFrame is samples of 16-bit PCM alternating between +level and -level.
+func pcmFrame(samples int, level int16) []byte {
+	frame := make([]byte, 0, 2*samples)
+	for index := range samples {
+		sample := level
+		if index%2 == 1 {
+			sample = -level
+		}
+		frame = binary.LittleEndian.AppendUint16(frame, uint16(sample)) //nolint:gosec // the bits of a signed sample
+	}
+	return frame
+}
+
 func TestDecisionTurnJudge(t *testing.T) {
 	stub := llmtest.NewStubClient()
 	stub.ScriptDecisions(
@@ -116,13 +160,13 @@ func TestDecisionTurnJudge(t *testing.T) {
 		llmtest.DecisionScript{Err: llm.ErrServerError},
 	)
 	judge := NewDecisionTurnJudge(stub, "")
-	finished, err := judge.Finished(t.Context(), "Wie spät ist es?", "Hallo.")
+	finished, err := judge.Finished(t.Context(), "dass du mir.", "Hallo.")
 	if err != nil || finished != 0.83 {
 		t.Fatalf("finished %v err %v", finished, err)
 	}
 	request := stub.DecisionRequests()[0]
 	state, _ := request.State.(map[string]any)
-	if request.Model != DefaultTurnJudgeModel || state["utterance"] != "Wie spät ist es?" || state["assistant_said_before"] != "Hallo." ||
+	if request.Model != DefaultTurnJudgeModel || state["utterance"] != "dass du mir" || state["assistant_said_before"] != "Hallo." ||
 		request.Questions["finished"].Kind != llm.DecisionNoul {
 		t.Fatalf("request %+v", request)
 	}
@@ -157,7 +201,7 @@ func TestTextTurnJudge(t *testing.T) {
 		"I was thinking -":        0.1,
 		"Wie spät ist es?":        0.9,
 		"Mach das Licht an!":      0.9,
-		"Das ist alles.":          0.75,
+		"Das ist alles.":          0.6,
 		"Erzähl mir einen Witz":   0.5,
 		"Ähm, also ich wollte äh": 0.1,
 	} {
@@ -167,8 +211,56 @@ func TestTextTurnJudge(t *testing.T) {
 	}
 }
 
+func TestWithoutGuessedStop(t *testing.T) {
+	for utterance, want := range map[string]string{"zu schnell.": "zu schnell", "Wirklich?": "Wirklich?", "und dann...": "und dann...", " Ja. ": "Ja"} {
+		if got := withoutGuessedStop(utterance); got != want {
+			t.Errorf("%q: %q, want %q", utterance, got, want)
+		}
+	}
+}
+
+func TestJoinUtterances(t *testing.T) {
+	for _, example := range []struct{ first, second, want string }{
+		{"", "Hallo.", "Hallo."},
+		{"Hallo.", "", "Hallo."},
+		{"dass du mir ...", "Nicht die Zeit gibst.", "dass du mir nicht die Zeit gibst."},
+		{"zu schnell.", "Die Antwort präsentierst.", "zu schnell die Antwort präsentierst."},
+		{"und dann…", "Über Nacht", "und dann über Nacht"},
+		{"Wirklich?", "Ja, wirklich.", "Wirklich? Ja, wirklich."},
+		{"Book a table", "for two people", "Book a table for two people"},
+	} {
+		if got := joinUtterances(example.first, example.second); got != example.want {
+			t.Errorf("join(%q, %q) = %q, want %q", example.first, example.second, got, example.want)
+		}
+	}
+}
+
+func TestWithProsody(t *testing.T) {
+	for _, example := range []struct{ words, prosody, want float64 }{
+		{0.77, 0.39, 0.53515}, {0.9, 0.8, 0.81}, {1, 0, 0.5}, {0.5, 2, 0.5}, {0.5, -1, 0.25},
+	} {
+		if got := withProsody(example.words, example.prosody); math.Abs(got-example.want) > 1e-9 {
+			t.Errorf("withProsody(%v, %v) = %v, want %v", example.words, example.prosody, got, example.want)
+		}
+	}
+}
+
+func TestCall_TheSoundWeighsInWithTurnPrediction(t *testing.T) {
+	fixture := startCall(t, &fakeLiveSpeaker{}, func(options *CallOptions) {
+		options.TurnJudge = fakeJudge{"Dass du mir nicht die Zeit gibst.": 0.8}
+		options.Transcription.Commit = llm.CommitTurnPrediction
+		options.CheckInBelow = -1
+	}, replyTurn(0, "Ok."))
+	fixture.transcription.transcripts <- llm.LiveTranscript{Kind: llm.LiveTranscriptPartial, Text: "Dass du mir nicht die Zeit gibst", TurnProbability: 0.2}
+	fixture.transcription.commit("Dass du mir nicht die Zeit gibst.")
+	decision, _ := fixture.await(EventTurnDecision, 1)
+	if decision.Words != 0.8 || decision.Prosody != 0.2 || math.Abs(decision.Confidence-0.48) > 1e-9 {
+		t.Fatalf("decision %+v", decision)
+	}
+}
+
 func TestTurnWait(t *testing.T) {
-	for finished, want := range map[float64]time.Duration{0: 2 * time.Second, 0.5: 500 * time.Millisecond, 1: 0, -1: 2 * time.Second, 2: 0} {
+	for finished, want := range map[float64]time.Duration{0: 2 * time.Second, 0.5: time.Second, 0.75: 500 * time.Millisecond, 1: 0, -1: 2 * time.Second, 2: 0} {
 		if got := turnWait(finished, 2*time.Second); got != want {
 			t.Errorf("turnWait(%v) = %v, want %v", finished, got, want)
 		}

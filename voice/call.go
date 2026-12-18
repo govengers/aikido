@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/govengers/aikido/agent"
 	"github.com/govengers/aikido/llm"
@@ -22,7 +25,7 @@ const (
 	DefaultResumeAfter = 1200 * time.Millisecond
 	// DefaultMaximumTurnWait is how long a reply is held after a pause the
 	// TurnJudge is sure is not the end of the turn.
-	DefaultMaximumTurnWait = 2500 * time.Millisecond
+	DefaultMaximumTurnWait = 3 * time.Second
 	// DefaultCheckInBelow is the TurnJudge estimate under which the call
 	// asks whether the caller is done instead of answering.
 	DefaultCheckInBelow = 0.25
@@ -68,11 +71,14 @@ type CallOptions struct {
 	Greeting string
 
 	// TurnJudge estimates after each pause whether the caller finished; nil
-	// is TextTurnJudge. NewDecisionTurnJudge asks a decision model.
+	// is TextTurnJudge. NewDecisionTurnJudge asks a decision model. With
+	// CommitTurnPrediction the transcriber's own estimate from the sound
+	// weighs in: the judge reads the words, the transcriber hears whether
+	// the voice dropped.
 	TurnJudge TurnJudge
 	// MaximumTurnWait is how long the reply is held after a pause judged
-	// surely unfinished; the hold shrinks with the square of the estimate
-	// (an estimate of 0.7 holds 9 % of it). Zero is DefaultMaximumTurnWait.
+	// surely unfinished; the hold shrinks in proportion to the estimate (an
+	// estimate of 0.7 holds 30 % of it). Zero is DefaultMaximumTurnWait.
 	MaximumTurnWait time.Duration
 	// CheckInBelow is the estimate under which the call, after the hold
 	// passed in silence, asks CheckInPrompt instead of answering. Zero is
@@ -119,6 +125,8 @@ type Call struct {
 	events        chan CallEvent
 	turnsDone     chan turnResult
 	judged        chan judgement
+	voiced        chan struct{} // the caller's audio holds speech
+	activity      voiceActivity
 	cancel        context.CancelFunc
 	finished      chan struct{}
 	turns         sync.WaitGroup
@@ -131,8 +139,9 @@ type Call struct {
 	heldResult       *turnResult   // the end of a reply that ran out while still held
 	audible          *audibleReply // a reply that is fully sent but still plays
 	lastTurn         int
-	pendingUtterance string // the caller's words that got no answer yet
-	checkingIn       bool   // CheckInPrompt was asked: the next words answer it
+	pendingUtterance string  // the caller's words that got no answer yet
+	turnProbability  float64 // the transcriber's estimate on the last partial, from the sound
+	checkingIn       bool    // CheckInPrompt was asked: the next words answer it
 	paused           bool
 	pausedAt         time.Time
 	resumeTimer      *time.Timer
@@ -151,6 +160,7 @@ type audibleReply struct {
 type judgement struct {
 	turn     *callTurn
 	finished float64
+	prosody  float64 // the transcriber's estimate from the sound, 0 when it gives none
 }
 
 // StartCall opens the transcription and starts the call. Cancelling ctx or
@@ -164,6 +174,7 @@ func StartCall(ctx context.Context, options *CallOptions) (*Call, error) {
 		events:       make(chan CallEvent, eventBufferSize*8),
 		turnsDone:    make(chan turnResult, 1),
 		judged:       make(chan judgement, 1),
+		voiced:       make(chan struct{}, 1),
 		finished:     make(chan struct{}),
 		history:      slices.Clone(options.History),
 		resumeTimer:  stoppedTimer(),
@@ -233,6 +244,12 @@ func stoppedTimer() *time.Timer {
 // Write sends the caller's audio, 16-bit little-endian mono PCM at
 // CallOptions.Transcription's sample rate.
 func (c *Call) Write(audio []byte) error {
+	if c.activity.speech(audio) {
+		select {
+		case c.voiced <- struct{}{}:
+		default: // the loop has not taken the last one yet
+		}
+	}
 	return c.transcription.Write(audio)
 }
 
@@ -287,6 +304,10 @@ func (c *Call) loop(ctx context.Context) {
 			c.finishTurn(ctx, result)
 		case verdict := <-c.judged:
 			c.decide(ctx, verdict)
+		case <-c.voiced:
+			if c.held() != nil {
+				c.holdTimer.Reset(c.options.MaximumTurnWait) // the caller speaks again: wait for the words
+			}
 		case <-c.holdTimer.C:
 			c.endHold(ctx)
 		case <-c.resumeTimer.C:
@@ -315,6 +336,7 @@ func (c *Call) shutDown() {
 func (c *Call) hear(ctx context.Context, transcript llm.LiveTranscript) {
 	switch transcript.Kind {
 	case llm.LiveTranscriptPartial:
+		c.turnProbability = transcript.TurnProbability
 		c.emit(ctx, CallEvent{Kind: EventPartial, Text: joinUtterances(c.openUtterance(), transcript.Text)})
 		if c.held() != nil {
 			// the caller goes on: hold the reply until the words are committed
@@ -324,6 +346,7 @@ func (c *Call) hear(ctx context.Context, transcript llm.LiveTranscript) {
 		c.hearOverReply(ctx, transcript.Text)
 	case llm.LiveTranscriptCommitted:
 		c.hearStretch(ctx, transcript.Text)
+		c.turnProbability = 0
 	default:
 	}
 }
@@ -398,6 +421,7 @@ func (c *Call) answerCheckIn(ctx context.Context, text string) {
 func (c *Call) startHeldTurn(ctx context.Context, utterance string) {
 	turn := c.startTurn(ctx, utterance, true)
 	lastReply := c.lastReply()
+	prosody := c.turnProbability
 	judge := c.options.TurnJudge
 	c.turns.Go(func() {
 		judgeContext, cancel := context.WithTimeout(ctx, turnJudgeTimeout)
@@ -407,7 +431,7 @@ func (c *Call) startHeldTurn(ctx context.Context, utterance string) {
 			finished, _ = TextTurnJudge.Finished(ctx, utterance, lastReply)
 		}
 		select {
-		case c.judged <- judgement{turn: turn, finished: finished}:
+		case c.judged <- judgement{turn: turn, finished: finished, prosody: prosody}:
 		case <-ctx.Done():
 		}
 	})
@@ -419,11 +443,18 @@ func (c *Call) decide(ctx context.Context, verdict judgement) {
 	if c.held() != verdict.turn {
 		return // dropped or released meanwhile
 	}
-	verdict.turn.finishedEstimate = verdict.finished
+	finished := verdict.finished
+	if c.options.Transcription.Commit == llm.CommitTurnPrediction {
+		finished = withProsody(finished, verdict.prosody)
+	}
+	verdict.turn.finishedEstimate = finished
 	verdict.turn.estimated = true
-	wait := turnWait(verdict.finished, c.options.MaximumTurnWait)
+	wait := turnWait(finished, c.options.MaximumTurnWait)
 	verdict.turn.wait = wait
-	c.emit(ctx, CallEvent{Kind: EventTurnDecision, Turn: verdict.turn.number, Text: verdict.turn.utterance, Confidence: verdict.finished, Wait: wait})
+	c.emit(ctx, CallEvent{
+		Kind: EventTurnDecision, Turn: verdict.turn.number, Text: verdict.turn.utterance,
+		Confidence: finished, Words: verdict.finished, Prosody: verdict.prosody, Wait: wait,
+	})
 	c.holdTimer.Reset(max(0, wait-time.Since(verdict.turn.started)))
 }
 
@@ -680,15 +711,25 @@ func (c *Call) emit(ctx context.Context, event CallEvent) {
 	}
 }
 
+// joinUtterances joins two stretches of the caller's speech. The full stop or
+// ellipsis a transcriber put at the pause between them goes, and the capital
+// it started the next stretch with: "dass du mir..." and "Nicht die Zeit."
+// are "dass du mir nicht die Zeit." A decision model judges the joined
+// words as one sentence only then (Jev 1.16: 0.11 with the marks, 0.78
+// without). A question or exclamation mark stays.
 func joinUtterances(first, second string) string {
+	first, second = strings.TrimSpace(first), strings.TrimSpace(second)
 	switch {
 	case first == "":
 		return second
 	case second == "":
 		return first
-	default:
+	case strings.HasSuffix(first, "?"), strings.HasSuffix(first, "!"):
 		return first + " " + second
 	}
+	first = strings.TrimSpace(strings.TrimRight(first, ".…"))
+	initial, size := utf8.DecodeRuneInString(second)
+	return first + " " + string(unicode.ToLower(initial)) + second[size:]
 }
 
 var errNoAnswer = errors.New("aikido/voice: the model answered nothing")

@@ -46,8 +46,9 @@ const (
 //   - EventResume: it was a backchannel or noise; play Turn on.
 //   - EventInterrupted: Turn was stopped; drop what is not played yet.
 //   - EventTurnDecision: the caller paused after Text; Confidence is the
-//     TurnJudge's estimate that the turn is over, Wait how long the reply
-//     to it is held for more words. EventUtterance follows once the hold
+//     estimate that the turn is over (Words the TurnJudge's from the words,
+//     Prosody the transcriber's from the sound, 0 without one), Wait how
+//     long the reply to it is held for more words. EventUtterance follows once the hold
 //     passed in silence and the turn is answered.
 //   - EventTurnEnd: Turn ran to its end; EndReason and Timing are set.
 //   - EventCallError: Err; with Turn set only that turn failed, without the
@@ -62,6 +63,8 @@ type CallEvent struct {
 	EndReason  agent.EndReason
 	Timing     *TurnTiming
 	Confidence float64
+	Words      float64
+	Prosody    float64
 	Wait       time.Duration
 	Err        error
 }

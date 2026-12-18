@@ -48,7 +48,7 @@ type decisionTurnJudge struct {
 }
 
 func (j *decisionTurnJudge) Finished(ctx context.Context, utterance, lastReply string) (float64, error) {
-	state := map[string]any{"utterance": utterance}
+	state := map[string]any{"utterance": withoutGuessedStop(utterance)}
 	if lastReply != "" {
 		state["assistant_said_before"] = lastReply
 	}
@@ -61,6 +61,19 @@ func (j *decisionTurnJudge) Finished(ctx context.Context, utterance, lastReply s
 		return 0, fmt.Errorf("aikido/voice: turn judge: %w", err)
 	}
 	return response.Answers["finished"].Noul, nil
+}
+
+// withoutGuessedStop drops the full stop a transcriber puts at the end of
+// every committed stretch: it says nothing about whether the speaker is done,
+// and a decision model takes it for the end of a sentence (Jev 1.16 on an
+// unfinished German clause: 0.54 with it, 0.04 without). An ellipsis, a
+// question or an exclamation mark stay.
+func withoutGuessedStop(utterance string) string {
+	text := strings.TrimSpace(utterance)
+	if strings.HasSuffix(text, ".") && !strings.HasSuffix(text, "..") {
+		return strings.TrimSuffix(text, ".")
+	}
+	return text
 }
 
 // TextTurnJudge judges by the words alone: a turn that ends on a comma, a
@@ -96,7 +109,7 @@ func (textTurnJudge) Finished(_ context.Context, utterance, _ string) (float64, 
 	case continuationWords[normalizeWord(last)]: // also before a full stop the transcriber guessed
 		return 0.1, nil
 	case strings.HasSuffix(text, "."):
-		return 0.75, nil
+		return 0.6, nil // a transcriber's full stop is a weak sign
 	default:
 		return 0.5, nil
 	}
@@ -104,10 +117,25 @@ func (textTurnJudge) Finished(_ context.Context, utterance, _ string) (float64, 
 
 // turnWait is how long a Call holds its reply after the caller paused with
 // the probability finished that the turn is over: maximum at 0, nothing at
-// 1, falling with the square so a likely end waits little.
+// 1, in proportion between. With the transcriber's own pause of about 0.5 s
+// a sure end is answered after 0.5 s of silence, an estimate of 0.7 after
+// 1.4 s, 0.3 after 2.6 s (MaximumTurnWait 3 s), close to the Claude app
+// (about 1 s after a finished sentence, a 2.2 s pause in an unfinished one
+// waited out, 18.12.2026).
 func turnWait(finished float64, maximum time.Duration) time.Duration {
 	open := 1 - math.Min(1, math.Max(0, finished))
-	return time.Duration(open * open * float64(maximum))
+	return time.Duration(open * float64(maximum))
+}
+
+// withProsody weighs the judge's estimate from the words with the
+// transcriber's from the sound: a clause that is complete in writing but
+// spoken with a voice that did not drop is not over. Measured on a live call
+// (18.12.2026): unfinished stretches 0.00 to 0.07 from the sound, complete
+// clauses the caller went on after 0.06 and 0.39 (the words: 0.64, 0.77),
+// ends of turns 0.48 to 0.91. The sound halves the estimate at most, so a
+// transcriber that misses a clear question delays it, never asks about it.
+func withProsody(words, prosody float64) float64 {
+	return words * (0.5 + 0.5*math.Min(1, math.Max(0, prosody)))
 }
 
 // checkInAnswer is what the caller's words after "are you done?" mean.
