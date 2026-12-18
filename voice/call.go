@@ -1,0 +1,449 @@
+package voice
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/govengers/aikido/agent"
+	"github.com/govengers/aikido/llm"
+)
+
+// Defaults StartCall applies to unset CallOptions fields.
+const (
+	// DefaultInterruptWords is how many words that are not backchannels the
+	// caller says over a reply before the reply stops.
+	DefaultInterruptWords = 2
+	// DefaultResumeAfter is how long a reply stays paused after the caller's
+	// last word before it goes on: a cough, a word lost in the noise.
+	DefaultResumeAfter = 1200 * time.Millisecond
+	// DefaultSpeechSampleRate is the rate the playback estimate assumes when
+	// CallOptions.Speech names none.
+	DefaultSpeechSampleRate = 24000
+	// playbackSlack covers the client's start delay and the network: a reply
+	// counts as audible this long after its sound should have run out.
+	playbackSlack = 300 * time.Millisecond
+	// interruptedMarker closes the history entry of a reply the caller
+	// talked over, so the model knows its answer was cut.
+	interruptedMarker = " [interrupted by the user]"
+)
+
+// MessageRunner runs one agent turn on a history the caller owns.
+// *agent.Session implements it.
+type MessageRunner interface {
+	RunWithMessages(ctx context.Context, history []llm.Message) (<-chan agent.Event, error)
+}
+
+// CallOptions configure a Call. Transcriber, Speaker and Runner are
+// required, and Speech.Voice for most speakers.
+type CallOptions struct {
+	// Transcriber hears the caller. Transcription is its request: a
+	// CommitVoiceActivity or CommitTurnPrediction strategy ends the caller's
+	// turn on its own; with CommitManual the caller ends it with
+	// Call.Commit.
+	Transcriber   llm.LiveTranscriber
+	Transcription llm.LiveTranscriptionRequest
+	// Speaker says the replies, Speech is its request.
+	Speaker llm.LiveSpeaker
+	Speech  llm.LiveSpeechRequest
+	// Runner answers each turn of the caller. Its system prompt should ask
+	// for spoken style, e.g. DefaultSpokenStyle.
+	Runner MessageRunner
+	// History seeds the conversation; it is copied.
+	History []llm.Message
+	// Greeting is said when the call starts; empty says nothing.
+	Greeting string
+	// InterruptWords is how many words that are not backchannels stop a
+	// running reply; zero is DefaultInterruptWords.
+	InterruptWords int
+	// Backchannels are the words that never stop a reply ("mhm", "okay",
+	// "genau"); nil is DefaultBackchannels. Words are compared lower case,
+	// letters and digits only.
+	Backchannels []string
+	// ResumeAfter is how long a paused reply waits for more words before it
+	// goes on; zero is DefaultResumeAfter.
+	ResumeAfter time.Duration
+}
+
+// Call is one hands-free conversation: the caller's audio goes in with
+// Write, everything that happens comes out of Events. The caller's turn ends
+// when the transcriber commits it, a reply starts at once and is spoken while
+// the model writes it. When the caller talks over a reply, the reply pauses
+// (EventPause); a backchannel or silence lets it go on (EventResume), real
+// words stop it (EventInterrupted) and the caller's words become the next
+// turn.
+//
+// Events of a turn carry its number. A client that plays the audio drops
+// what it holds of a turn on EventInterrupted and ignores late audio of that
+// turn: an event or two may still be on the way.
+type Call struct {
+	options       CallOptions
+	backchannels  map[string]bool
+	transcription llm.LiveTranscription
+	events        chan CallEvent
+	turnsDone     chan turnResult
+	cancel        context.CancelFunc
+	finished      chan struct{}
+	turns         sync.WaitGroup
+
+	historyMutex sync.Mutex
+	history      []llm.Message
+
+	// owned by the loop goroutine
+	current          *callTurn
+	audible          *audibleReply // a reply that is fully sent but still plays
+	lastTurn         int
+	pendingUtterance string // words of an interrupted turn that got no answer yet
+	paused           bool
+	pausedAt         time.Time
+	resumeTimer      *time.Timer
+}
+
+// audibleReply is a reply whose sound was all handed out while the client
+// still plays it: the caller can still talk over it. Its history is booked
+// when the sound ran out, or as far as it was heard when it is interrupted.
+type audibleReply struct {
+	turn     *callTurn
+	messages []llm.Message
+}
+
+// StartCall opens the transcription and starts the call. Cancelling ctx or
+// Close ends it; Events then closes.
+func StartCall(ctx context.Context, options *CallOptions) (*Call, error) {
+	if err := validateCallOptions(options); err != nil {
+		return nil, err
+	}
+	call := &Call{
+		options:      withCallDefaults(*options),
+		events:       make(chan CallEvent, eventBufferSize*8),
+		turnsDone:    make(chan turnResult, 1),
+		finished:     make(chan struct{}),
+		history:      slices.Clone(options.History),
+		resumeTimer:  stoppedTimer(),
+		backchannels: map[string]bool{},
+	}
+	for _, word := range call.options.Backchannels {
+		call.backchannels[normalizeWord(word)] = true
+	}
+	transcription, err := options.Transcriber.TranscribeLive(ctx, options.Transcription)
+	if err != nil {
+		return nil, fmt.Errorf("aikido/voice: call: open transcription: %w", err)
+	}
+	call.transcription = transcription
+	callContext, cancel := context.WithCancel(ctx)
+	call.cancel = cancel
+	go call.loop(callContext)
+	return call, nil
+}
+
+func validateCallOptions(options *CallOptions) error {
+	switch {
+	case options == nil:
+		return fmt.Errorf("aikido/voice: nil CallOptions: %w", llm.ErrInvalidRequest)
+	case options.Transcriber == nil, options.Speaker == nil, options.Runner == nil:
+		return fmt.Errorf("aikido/voice: CallOptions needs Transcriber, Speaker and Runner: %w", llm.ErrInvalidRequest)
+	case options.InterruptWords < 0, options.ResumeAfter < 0:
+		return fmt.Errorf("aikido/voice: negative InterruptWords or ResumeAfter: %w", llm.ErrInvalidRequest)
+	}
+	return nil
+}
+
+func withCallDefaults(options CallOptions) CallOptions {
+	if options.InterruptWords == 0 {
+		options.InterruptWords = DefaultInterruptWords
+	}
+	if options.ResumeAfter == 0 {
+		options.ResumeAfter = DefaultResumeAfter
+	}
+	if options.Backchannels == nil {
+		options.Backchannels = DefaultBackchannels
+	}
+	return options
+}
+
+func stoppedTimer() *time.Timer {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	return timer
+}
+
+// Write sends the caller's audio, 16-bit little-endian mono PCM at
+// CallOptions.Transcription's sample rate.
+func (c *Call) Write(audio []byte) error {
+	return c.transcription.Write(audio)
+}
+
+// Commit ends the caller's turn now; needed only with CommitManual.
+func (c *Call) Commit() error {
+	return c.transcription.Commit()
+}
+
+// Events delivers what happens in the call. The consumer must drain it; it
+// closes when the call ended.
+func (c *Call) Events() <-chan CallEvent { return c.events }
+
+// History is a copy of the conversation so far: the answered turns whole,
+// tool calls included, and interrupted replies up to where they were cut.
+func (c *Call) History() []llm.Message {
+	c.historyMutex.Lock()
+	defer c.historyMutex.Unlock()
+	return slices.Clone(c.history)
+}
+
+// Close ends the call and waits until its goroutines are gone. It is safe to
+// call more than once.
+func (c *Call) Close() error {
+	c.cancel()
+	<-c.finished
+	return nil
+}
+
+// loop is the call's one goroutine for its state; turns run beside it and
+// report back on turnsDone.
+func (c *Call) loop(ctx context.Context) {
+	defer c.shutDown()
+	if c.options.Greeting != "" {
+		c.startTurn(ctx, "")
+	}
+	transcripts := c.transcription.Transcripts()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case transcript, ok := <-transcripts:
+			if !ok {
+				if err := c.transcription.Err(); err != nil {
+					c.emit(ctx, CallEvent{Kind: EventCallError, Err: err})
+				}
+				return
+			}
+			c.hear(ctx, transcript)
+		case result := <-c.turnsDone:
+			c.finishTurn(ctx, result)
+		case <-c.resumeTimer.C:
+			c.resume(ctx)
+		}
+	}
+}
+
+func (c *Call) shutDown() {
+	c.cancel()
+	if c.current != nil {
+		c.current.cancel()
+	}
+	c.turns.Wait()
+	if c.audible != nil {
+		c.bookAudible()
+	}
+	_ = c.transcription.Close()
+	c.resumeTimer.Stop()
+	close(c.events)
+	close(c.finished)
+}
+
+// hear handles one transcript of the caller.
+func (c *Call) hear(ctx context.Context, transcript llm.LiveTranscript) {
+	switch transcript.Kind {
+	case llm.LiveTranscriptPartial:
+		c.emit(ctx, CallEvent{Kind: EventPartial, Text: transcript.Text})
+		c.hearOverReply(ctx, transcript.Text)
+	case llm.LiveTranscriptCommitted:
+		c.hearUtterance(ctx, transcript.Text)
+	default:
+	}
+}
+
+// replyInEar is the reply the caller can talk over: the running one, or a
+// sent one whose sound still plays. A sent reply whose sound ran out is
+// booked here.
+func (c *Call) replyInEar(now time.Time) *callTurn {
+	if c.current != nil {
+		return c.current
+	}
+	if c.audible == nil {
+		return nil
+	}
+	if !c.paused && now.After(c.audible.turn.playbackEnd(c.sampleRate())) {
+		c.bookAudible()
+		return nil
+	}
+	return c.audible.turn
+}
+
+func (c *Call) bookAudible() {
+	c.appendHistory(c.audible.turn.utterance, c.audible.messages)
+	c.audible = nil
+}
+
+func (c *Call) sampleRate() int {
+	if c.options.Speech.SampleRate > 0 {
+		return c.options.Speech.SampleRate
+	}
+	return DefaultSpeechSampleRate
+}
+
+// hearOverReply pauses a reply the caller talks over and stops it once the
+// caller says more than backchannels.
+func (c *Call) hearOverReply(ctx context.Context, text string) {
+	now := time.Now()
+	turn := c.replyInEar(now)
+	if turn == nil {
+		return
+	}
+	if turn.speaking.Load() {
+		if !c.paused {
+			c.paused = true
+			c.pausedAt = now
+			c.emit(ctx, CallEvent{Kind: EventPause, Turn: turn.number})
+		}
+		c.resumeTimer.Reset(c.options.ResumeAfter)
+	}
+	if countWords(text, c.backchannels) >= c.options.InterruptWords {
+		c.interrupt(ctx, now)
+	}
+}
+
+// hearUtterance handles a committed turn of the caller: a backchannel lets a
+// reply in the caller's ear go on, anything else stops it and is answered.
+func (c *Call) hearUtterance(ctx context.Context, text string) {
+	if countAllWords(text) == 0 {
+		return
+	}
+	now := time.Now()
+	if c.replyInEar(now) != nil {
+		if countWords(text, c.backchannels) == 0 {
+			c.resume(ctx)
+			return
+		}
+		c.interrupt(ctx, now)
+	}
+	utterance := joinUtterances(c.pendingUtterance, text)
+	c.pendingUtterance = ""
+	c.startTurn(ctx, utterance)
+}
+
+// resume lets a paused reply go on.
+func (c *Call) resume(ctx context.Context) {
+	c.resumeTimer.Stop()
+	if !c.paused {
+		return
+	}
+	c.paused = false
+	turn := c.current
+	if turn == nil && c.audible != nil {
+		turn = c.audible.turn
+	}
+	if turn != nil {
+		turn.pausedFor += time.Since(c.pausedAt)
+		c.emit(ctx, CallEvent{Kind: EventResume, Turn: turn.number})
+	}
+}
+
+// interrupt stops the reply in the caller's ear. A reply that said something
+// stays in the history up to there; the words of a turn that got no answer
+// yet open the next one.
+func (c *Call) interrupt(ctx context.Context, now time.Time) {
+	if c.paused {
+		now = c.pausedAt // nothing played since the pause
+	}
+	c.paused = false
+	c.resumeTimer.Stop()
+	if c.current == nil {
+		audible := c.audible
+		c.audible = nil
+		c.emit(ctx, CallEvent{Kind: EventInterrupted, Turn: audible.turn.number})
+		heard := audible.turn.heardText(now, c.sampleRate())
+		c.appendHistory(audible.turn.utterance, []llm.Message{{Role: llm.RoleAssistant, Content: heard + interruptedMarker}})
+		return
+	}
+	turn := c.current
+	c.current = nil
+	turn.cancel()
+	c.emit(ctx, CallEvent{Kind: EventInterrupted, Turn: turn.number})
+	spoken := turn.spokenText()
+	if spoken == "" {
+		c.pendingUtterance = joinUtterances(c.pendingUtterance, turn.utterance)
+		return
+	}
+	c.appendHistory(turn.utterance, []llm.Message{{Role: llm.RoleAssistant, Content: spoken + interruptedMarker}})
+}
+
+// startTurn answers utterance, or says the greeting when it is empty.
+func (c *Call) startTurn(ctx context.Context, utterance string) {
+	c.lastTurn++
+	turnContext, cancel := context.WithCancel(ctx)
+	turn := &callTurn{call: c, number: c.lastTurn, utterance: utterance, started: time.Now(), cancel: cancel}
+	c.current = turn
+	var messages []llm.Message
+	if utterance != "" {
+		c.emit(ctx, CallEvent{Kind: EventUtterance, Turn: turn.number, Text: utterance})
+		messages = append(c.History(), llm.Message{Role: llm.RoleUser, Content: utterance})
+	}
+	c.turns.Go(func() {
+		result := turn.run(turnContext, messages)
+		select {
+		case c.turnsDone <- result:
+		case <-ctx.Done():
+		}
+	})
+}
+
+// finishTurn books a turn that ran to its end; an interrupted one was booked
+// by interrupt.
+func (c *Call) finishTurn(ctx context.Context, result turnResult) {
+	result.turn.cancel()
+	if c.current != result.turn {
+		return
+	}
+	c.current = nil
+	switch {
+	case result.err == nil && result.turn.speaking.Load() && (c.paused || time.Now().Before(result.turn.playbackEnd(c.sampleRate()))):
+		c.audible = &audibleReply{turn: result.turn, messages: result.messages} // a pause stays on
+	case result.err == nil:
+		c.paused = false
+		c.resumeTimer.Stop()
+		c.appendHistory(result.turn.utterance, result.messages)
+	default:
+		c.paused = false
+		c.resumeTimer.Stop()
+		c.emit(ctx, CallEvent{Kind: EventCallError, Turn: result.turn.number, Err: result.err})
+	}
+	timing := result.turn.timing()
+	c.emit(ctx, CallEvent{Kind: EventTurnEnd, Turn: result.turn.number, EndReason: result.reason, Timing: &timing})
+}
+
+func (c *Call) appendHistory(utterance string, reply []llm.Message) {
+	c.historyMutex.Lock()
+	defer c.historyMutex.Unlock()
+	if utterance != "" {
+		c.history = append(c.history, llm.Message{Role: llm.RoleUser, Content: utterance})
+	}
+	c.history = append(c.history, reply...)
+}
+
+// emit hands an event to the consumer unless ctx is over.
+func (c *Call) emit(ctx context.Context, event CallEvent) {
+	if ctx.Err() != nil {
+		return
+	}
+	select {
+	case c.events <- event:
+	case <-ctx.Done():
+	}
+}
+
+func joinUtterances(first, second string) string {
+	switch {
+	case first == "":
+		return second
+	case second == "":
+		return first
+	default:
+		return first + " " + second
+	}
+}
+
+var errNoAnswer = errors.New("aikido/voice: the model answered nothing")
