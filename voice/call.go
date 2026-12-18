@@ -20,6 +20,12 @@ const (
 	// DefaultResumeAfter is how long a reply stays paused after the caller's
 	// last word before it goes on: a cough, a word lost in the noise.
 	DefaultResumeAfter = 1200 * time.Millisecond
+	// DefaultSpeechSampleRate is the rate the playback estimate assumes when
+	// CallOptions.Speech names none.
+	DefaultSpeechSampleRate = 24000
+	// playbackSlack covers the client's start delay and the network: a reply
+	// counts as audible this long after its sound should have run out.
+	playbackSlack = 300 * time.Millisecond
 	// interruptedMarker closes the history entry of a reply the caller
 	// talked over, so the model knows its answer was cut.
 	interruptedMarker = " [interrupted by the user]"
@@ -88,10 +94,20 @@ type Call struct {
 
 	// owned by the loop goroutine
 	current          *callTurn
+	audible          *audibleReply // a reply that is fully sent but still plays
 	lastTurn         int
 	pendingUtterance string // words of an interrupted turn that got no answer yet
 	paused           bool
+	pausedAt         time.Time
 	resumeTimer      *time.Timer
+}
+
+// audibleReply is a reply whose sound was all handed out while the client
+// still plays it: the caller can still talk over it. Its history is booked
+// when the sound ran out, or as far as it was heard when it is interrupted.
+type audibleReply struct {
+	turn     *callTurn
+	messages []llm.Message
 }
 
 // StartCall opens the transcription and starts the call. Cancelling ctx or
@@ -219,6 +235,9 @@ func (c *Call) shutDown() {
 		c.current.cancel()
 	}
 	c.turns.Wait()
+	if c.audible != nil {
+		c.bookAudible()
+	}
 	_ = c.transcription.Close()
 	c.resumeTimer.Stop()
 	close(c.events)
@@ -237,37 +256,69 @@ func (c *Call) hear(ctx context.Context, transcript llm.LiveTranscript) {
 	}
 }
 
+// replyInEar is the reply the caller can talk over: the running one, or a
+// sent one whose sound still plays. A sent reply whose sound ran out is
+// booked here.
+func (c *Call) replyInEar(now time.Time) *callTurn {
+	if c.current != nil {
+		return c.current
+	}
+	if c.audible == nil {
+		return nil
+	}
+	if !c.paused && now.After(c.audible.turn.playbackEnd(c.sampleRate())) {
+		c.bookAudible()
+		return nil
+	}
+	return c.audible.turn
+}
+
+func (c *Call) bookAudible() {
+	c.appendHistory(c.audible.turn.utterance, c.audible.messages)
+	c.audible = nil
+}
+
+func (c *Call) sampleRate() int {
+	if c.options.Speech.SampleRate > 0 {
+		return c.options.Speech.SampleRate
+	}
+	return DefaultSpeechSampleRate
+}
+
 // hearOverReply pauses a reply the caller talks over and stops it once the
 // caller says more than backchannels.
 func (c *Call) hearOverReply(ctx context.Context, text string) {
-	turn := c.current
+	now := time.Now()
+	turn := c.replyInEar(now)
 	if turn == nil {
 		return
 	}
 	if turn.speaking.Load() {
 		if !c.paused {
 			c.paused = true
+			c.pausedAt = now
 			c.emit(ctx, CallEvent{Kind: EventPause, Turn: turn.number})
 		}
 		c.resumeTimer.Reset(c.options.ResumeAfter)
 	}
 	if countWords(text, c.backchannels) >= c.options.InterruptWords {
-		c.interrupt(ctx)
+		c.interrupt(ctx, now)
 	}
 }
 
 // hearUtterance handles a committed turn of the caller: a backchannel lets a
-// running reply go on, anything else stops it and is answered.
+// reply in the caller's ear go on, anything else stops it and is answered.
 func (c *Call) hearUtterance(ctx context.Context, text string) {
 	if countAllWords(text) == 0 {
 		return
 	}
-	if c.current != nil {
+	now := time.Now()
+	if c.replyInEar(now) != nil {
 		if countWords(text, c.backchannels) == 0 {
 			c.resume(ctx)
 			return
 		}
-		c.interrupt(ctx)
+		c.interrupt(ctx, now)
 	}
 	utterance := joinUtterances(c.pendingUtterance, text)
 	c.pendingUtterance = ""
@@ -281,19 +332,35 @@ func (c *Call) resume(ctx context.Context) {
 		return
 	}
 	c.paused = false
-	if c.current != nil {
-		c.emit(ctx, CallEvent{Kind: EventResume, Turn: c.current.number})
+	turn := c.current
+	if turn == nil && c.audible != nil {
+		turn = c.audible.turn
+	}
+	if turn != nil {
+		turn.pausedFor += time.Since(c.pausedAt)
+		c.emit(ctx, CallEvent{Kind: EventResume, Turn: turn.number})
 	}
 }
 
-// interrupt stops the running reply. A reply that said something stays in
-// the history up to there; the words of a turn that got no answer yet open
-// the next one.
-func (c *Call) interrupt(ctx context.Context) {
-	turn := c.current
-	c.current = nil
+// interrupt stops the reply in the caller's ear. A reply that said something
+// stays in the history up to there; the words of a turn that got no answer
+// yet open the next one.
+func (c *Call) interrupt(ctx context.Context, now time.Time) {
+	if c.paused {
+		now = c.pausedAt // nothing played since the pause
+	}
 	c.paused = false
 	c.resumeTimer.Stop()
+	if c.current == nil {
+		audible := c.audible
+		c.audible = nil
+		c.emit(ctx, CallEvent{Kind: EventInterrupted, Turn: audible.turn.number})
+		heard := audible.turn.heardText(now, c.sampleRate())
+		c.appendHistory(audible.turn.utterance, []llm.Message{{Role: llm.RoleAssistant, Content: heard + interruptedMarker}})
+		return
+	}
+	turn := c.current
+	c.current = nil
 	turn.cancel()
 	c.emit(ctx, CallEvent{Kind: EventInterrupted, Turn: turn.number})
 	spoken := turn.spokenText()
@@ -332,11 +399,16 @@ func (c *Call) finishTurn(ctx context.Context, result turnResult) {
 		return
 	}
 	c.current = nil
-	c.paused = false
-	c.resumeTimer.Stop()
-	if result.err == nil {
+	switch {
+	case result.err == nil && result.turn.speaking.Load() && (c.paused || time.Now().Before(result.turn.playbackEnd(c.sampleRate()))):
+		c.audible = &audibleReply{turn: result.turn, messages: result.messages} // a pause stays on
+	case result.err == nil:
+		c.paused = false
+		c.resumeTimer.Stop()
 		c.appendHistory(result.turn.utterance, result.messages)
-	} else {
+	default:
+		c.paused = false
+		c.resumeTimer.Stop()
 		c.emit(ctx, CallEvent{Kind: EventCallError, Turn: result.turn.number, Err: result.err})
 	}
 	timing := result.turn.timing()

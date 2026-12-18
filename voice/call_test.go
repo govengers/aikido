@@ -225,12 +225,14 @@ func TestCall_GreetsThenAnswersWithTextAndSound(t *testing.T) {
 	if err := fixture.call.Write([]byte{1, 2}); err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(playbackSlack + 50*time.Millisecond) // the greeting played out
 	fixture.transcription.commit("What time is it in Berlin?")
 	utterance, _ := fixture.await(EventUtterance, 2)
 	if utterance.Text != "What time is it in Berlin?" {
 		t.Fatalf("utterance %q", utterance.Text)
 	}
 	end, reply := fixture.await(EventTurnEnd, 2)
+	_ = fixture.call.Close() // books the reply that may still play
 	if !hasAudio(reply, 2, "pcm:It is noon in Berlin.") || !hasAudio(reply, 2, "pcm:Anything else?") {
 		t.Fatalf("reply audio missing: %v", callKinds(reply))
 	}
@@ -275,6 +277,46 @@ func TestCall_RealWordsOverAReplyStopIt(t *testing.T) {
 	history := fixture.call.History()
 	if len(history) < 2 || history[0].Content != "Tell me the weather" || !strings.HasSuffix(history[1].Content, interruptedMarker) {
 		t.Fatalf("history %+v", history)
+	}
+}
+
+func TestCall_TalkingOverASentReplyStopsWhatStillPlays(t *testing.T) {
+	// 32 kHz PCM is 64 bytes a millisecond: "pcm:" plus the sentence plays for about a second
+	fixture := startCall(t, &fakeLiveSpeaker{}, func(options *CallOptions) { options.Speech.SampleRate = 32 },
+		replyTurn(0, "The sea is wide and deep and full of stories. "), replyTurn(0, "Sure."))
+
+	fixture.transcription.commit("Tell me about the sea")
+	fixture.await(EventTurnEnd, 1) // all sound sent, the client still plays it
+	fixture.transcription.partial("stop that please")
+	fixture.await(EventPause, 1)
+	fixture.await(EventInterrupted, 1)
+	fixture.transcription.commit("stop that please")
+	fixture.await(EventTurnEnd, 2)
+	_ = fixture.call.Close()
+	history := fixture.call.History()
+	if len(history) != 4 || !strings.HasSuffix(history[1].Content, interruptedMarker) ||
+		strings.Contains(history[1].Content, "stories") || history[2].Content != "stop that please" {
+		t.Fatalf("history %+v", history)
+	}
+}
+
+func TestCallTurn_HeardText(t *testing.T) {
+	turn := &callTurn{started: time.Unix(100, 0)}
+	turn.spoken.WriteString("one two three four")
+	turn.firstAudio.Store(int64(time.Second))
+	turn.audioBytes.Store(4 * 2 * 10) // 4 s at 10 Hz
+	for offset, want := range map[time.Duration]string{
+		500 * time.Millisecond:  "one", // a word begun is a word heard
+		2 * time.Second:         "one two three",
+		3500 * time.Millisecond: "one two three four",
+		10 * time.Second:        "one two three four",
+	} {
+		if got := turn.heardText(time.Unix(101, 0).Add(offset), 10); got != want {
+			t.Errorf("after %v: %q, want %q", offset, got, want)
+		}
+	}
+	if got := turn.heardText(time.Unix(100, 0), 10); got != "" {
+		t.Errorf("before the sound: %q", got)
 	}
 }
 
@@ -331,6 +373,7 @@ func TestCall_WordsBeforeTheReplyJoinTheNextTurn(t *testing.T) {
 		t.Fatalf("utterance %q", utterance.Text)
 	}
 	fixture.await(EventTurnEnd, 2)
+	_ = fixture.call.Close()
 	history := fixture.call.History()
 	if len(history) != 2 || history[0].Content != "Book a table for two people" {
 		t.Fatalf("history %+v", history)

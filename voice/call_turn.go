@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/govengers/aikido/agent"
 	"github.com/govengers/aikido/llm"
@@ -87,6 +88,8 @@ type callTurn struct {
 	firstText  atomic.Int64 // nanoseconds after started
 	firstAudio atomic.Int64
 	finished   atomic.Int64
+	audioBytes atomic.Int64  // the sound handed out so far
+	pausedFor  time.Duration // how long the client held the sound; owned by the call's loop
 
 	spokenMutex sync.Mutex
 	spoken      strings.Builder // what was handed to the speech so far
@@ -212,6 +215,7 @@ func (t *callTurn) handOutAudio(ctx context.Context) {
 		if t.firstAudio.CompareAndSwap(0, int64(time.Since(t.started))) {
 			t.speaking.Store(true)
 		}
+		t.audioBytes.Add(int64(len(chunk)))
 		t.call.emit(ctx, CallEvent{Kind: EventReplyAudio, Turn: t.number, Audio: chunk})
 	}
 }
@@ -276,6 +280,35 @@ func (t *callTurn) closeSpeech() {
 			_ = t.speech.Close()
 		}
 	}()
+}
+
+// playbackEnd is when the client will have played the sound handed out so
+// far, if it plays it from the first chunk on without a gap.
+func (t *callTurn) playbackEnd(sampleRate int) time.Time {
+	return t.started.Add(time.Duration(t.firstAudio.Load()) + t.pausedFor + t.audioDuration(sampleRate) + playbackSlack)
+}
+
+func (t *callTurn) audioDuration(sampleRate int) time.Duration {
+	return time.Duration(t.audioBytes.Load()) * time.Second / time.Duration(2*sampleRate)
+}
+
+// heardText is the part of the spoken text the client played until now, cut
+// at a word: the share of the sound played is taken as the share of the text.
+func (t *callTurn) heardText(now time.Time, sampleRate int) string {
+	spoken := []rune(t.spokenText())
+	total := t.audioDuration(sampleRate)
+	played := now.Sub(t.started.Add(time.Duration(t.firstAudio.Load()) + t.pausedFor))
+	if total <= 0 || played >= total {
+		return string(spoken)
+	}
+	if played <= 0 {
+		return ""
+	}
+	cut := int(float64(len(spoken)) * float64(played) / float64(total))
+	for cut < len(spoken) && !unicode.IsSpace(spoken[cut]) {
+		cut++
+	}
+	return strings.TrimSpace(string(spoken[:cut]))
 }
 
 func (t *callTurn) spokenText() string {
