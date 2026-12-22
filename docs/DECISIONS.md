@@ -344,7 +344,7 @@ Tools that need a logger, a clock, or a storage handle capture them at registrat
 ## ADR-022 - Public/internal split: `retry` internal, `sseparse` un-extracted, `llmtest` public
 
 **Date:** 29.04.2026
-**Status:** Accepted
+**Status:** Accepted (point 1 superseded by ADR-027, `retry` is public; point 2 by ADR-051, the SSE data-line reader is `internal/sse`)
 
 **Context.** v1 should commit to public API surface only for packages with actual external consumers. The locked design had `retry` public (for "users implementing custom providers" - none exist in v1), `internal/sseparse/` extracted (for "future providers" - v2's direct Anthropic uses a different SSE format entirely), and `internal/testutil.StubClient` hidden (despite being directly useful to every aikido consumer testing their own integrations).
 
@@ -1137,3 +1137,22 @@ metrics.
 - Released as a patch: it fixes the turn taking of `voice.Call`; the added options and events are additive.
 
 **Consequences.** Verified with the caller's own recorded voice: a 30 s turn with six pauses up to 2.2 s is answered once, at its end; a finished question is answered 0.3 to 0.8 s after the commit, and when the hold exceeds the model's latency the answer plays the moment the hold ends. A call makes one decision call per pause. Prompts (check-in, go-ahead) are not part of the history. The hold is measured from the commit, so `TurnTiming` includes it and reports it as `Wait`. The weights and the 3 s are tuned on one speaker in German; `EventTurnDecision` carries both estimates for tuning.
+
+---
+
+## ADR-051 - Voxtral speech in `llm/mistral`: a streamed request per sentence, not the realtime socket
+
+**Date:** 22.12.2026
+**Status:** Accepted
+
+**Context.** `voice.Call` speaks through `llm/elevenlabs`. Mistral's Voxtral TTS is a third of the price (OpenRouter lists `mistralai/voxtral-mini-tts-3-1` at 0.000013 USD per character, `elevenlabs/eleven-v4-turbo` at 0.00004), has German preset voices, and its open-weights version `Voxtral-4B-TTS-2603` runs on a local machine. OpenRouter serves Voxtral on `/audio/speech` as a whole clip only: 0.5 to 0.8 s for a sentence of 36 to 50 characters (22.12.2026), so `voice.Pipeline` can use it as it is, but `voice.Call` needs an `llm.LiveSpeaker`. Mistral's API speaks in three ways: `POST /v1/audio/speech` answers JSON with base64 `audio_data`; with `stream: true` server-sent events `speech.audio.delta` (`audio_data`) and `speech.audio.done` (with token usage); and a realtime WebSocket that takes text in pieces. The local servers differ from it and from each other: voxtral-tts-server (Rust) streams server-sent events with the audio in `delta`, always 16-bit PCM; mlx-audio, the one fast enough on Apple silicon, streams the audio itself, chunked; both take `voice` where Mistral takes `voice_id`, and neither has the WebSocket. Mistral documents its own `pcm` as 32-bit float, `llm`'s PCM is 16-bit.
+
+**Decision.**
+- A package `llm/mistral` with `NewClient(&Options{APIKey, BaseURL, Dialect, HTTPClient})`. `DialectMistral` (default, needs the key) sends `voice_id` and reads a whole clip from JSON; `DialectOpenAI` sends `voice` and reads the raw audio. The client implements `llm.SpeechGenerator` and `llm.LiveSpeaker`.
+- A live speech sends one streamed `/audio/speech` request per `Say`; texts said while one streams are joined into the next request (up to 1000 bytes). The requests run one after the other, so the sound stays in order. The answer is read as server-sent events when it says `text/event-stream` (audio in `audio_data`, `delta` or `audio`), else as chunked audio.
+- Mistral is asked for `wav`, whose header says whether the samples are 16-bit or 32-bit float; OpenAI-compatible servers for `pcm`, 16-bit by OpenAI's definition. One decoder turns either into 16-bit mono PCM at 24 kHz and refuses anything else. `Speak` with `Format: "pcm"` goes the same way.
+- The realtime WebSocket is not used: no local server has it, and `voice.Call` hands over whole sentences anyway. It is the upgrade path once intonation across sentences matters on Mistral's API.
+- No retries, no usage report: prices stay with the caller (ADR-025, `voice.Options.SpeechUSDPerCharacter`); Mistral's done event counts tokens, not money.
+- The HTTP status mapping (written out in openrouter, codex and elevenlabs) and the SSE data-line reader (openrouter and codex) moved to `internal/httpstatus` and `internal/sse` first, so the new client calls them instead of adding a copy.
+
+**Consequences.** Verified live on 22.12.2026 against local servers on an M5 Max, two German sentences, the second said after the first sound, transcribed back through OpenRouter: mlx-audio (`mlx-community/Voxtral-4B-TTS-2603-mlx-bf16`) gives the first sound 0.66 to 0.73 s after the first `Say` and runs at 0.35 times real time, word for word; voxtral-tts-server gives it after 0.95 s warm, runs at 1.05 to 1.3 times real time (slower than playback) and sometimes speaks a garbled phrase before the text, with `Speak` too. Mistral's own streaming is tested only against a fake built from its documented events, for want of a key; that `voxtral-mini-tts-3-1` is a model id of Mistral's API is taken from OpenRouter (Mistral's docs name `voxtral-mini-tts-3-0`). Each sentence is a generation of its own, so there is no intonation across sentences, and each pays the time to its first sound (mlx-audio sends its first chunk after its `streaming_interval`, 2 s of sound by default; 0.5 s would bring the first sound to some 0.2 s, but the field is mlx-audio's own and not sent). `llm/elevenlabs` now maps 402 and 408 like the other clients, `llm/codex` a status that is no error at all to `llm.ErrServerError`.
