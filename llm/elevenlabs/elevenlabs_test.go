@@ -305,14 +305,3 @@ func TestSpeakLive_Validates(t *testing.T) {
 		t.Error("unreachable API: no error")
 	}
 }
-
-func TestStatusError(t *testing.T) {
-	for status, want := range map[int]error{
-		http.StatusForbidden: llm.ErrAuthentication, http.StatusTooManyRequests: llm.ErrRateLimited,
-		http.StatusBadGateway: llm.ErrServerError, http.StatusBadRequest: llm.ErrInvalidRequest,
-	} {
-		if got := statusError(status); !errors.Is(got, want) {
-			t.Errorf("%d: %v", status, got)
-		}
-	}
-}

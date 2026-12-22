@@ -27,6 +27,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/govengers/aikido/internal/httpstatus"
+	"github.com/govengers/aikido/internal/sse"
 	"github.com/govengers/aikido/llm"
 	"github.com/govengers/aikido/retry"
 )
@@ -249,20 +251,7 @@ func transportError(ctx context.Context, operation string, err error) error {
 func statusError(response *http.Response) error {
 	detail, _ := io.ReadAll(io.LimitReader(response.Body, maximumErrorDetailBytes))
 	_ = response.Body.Close()
-	return fmt.Errorf("codex: status %d: %s: %w", response.StatusCode, strings.TrimSpace(string(detail)), statusSentinel(response.StatusCode))
-}
-
-func statusSentinel(status int) error {
-	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusPaymentRequired:
-		return llm.ErrAuthentication
-	case status == http.StatusTooManyRequests:
-		return llm.ErrRateLimited
-	case status >= http.StatusInternalServerError || status == http.StatusRequestTimeout:
-		return llm.ErrServerError
-	default:
-		return llm.ErrInvalidRequest
-	}
+	return fmt.Errorf("codex: status %d: %s: %w", response.StatusCode, strings.TrimSpace(string(detail)), httpstatus.Sentinel(response.StatusCode))
 }
 
 // tokenError is a failed TokenSource.Token inside do. retryPolicy never
@@ -488,12 +477,12 @@ func (r *streamReader) read(ctx context.Context, body io.Reader) error {
 // that data carries anyway, and an undecodable line carries nothing usable,
 // so both report false.
 func parseStreamLine(line string) (streamEvent, bool) {
-	data, ok := strings.CutPrefix(line, "data:")
+	data, ok := sse.Data(line)
 	if !ok {
 		return streamEvent{}, false
 	}
 	var event streamEvent
-	if json.Unmarshal([]byte(strings.TrimSpace(data)), &event) != nil {
+	if json.Unmarshal([]byte(data), &event) != nil {
 		return streamEvent{}, false
 	}
 	return event, true

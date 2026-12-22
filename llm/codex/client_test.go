@@ -33,7 +33,7 @@ func newClient(t *testing.T, handler http.HandlerFunc) *Client {
 	return client
 }
 
-func sse(events ...string) string {
+func streamBody(events ...string) string {
 	var builder strings.Builder
 	for _, event := range events {
 		var probe struct{ Type string }
@@ -70,7 +70,7 @@ func TestComplete_RequestShapeAndText(t *testing.T) {
 		if format := body["text"].(map[string]any)["format"].(map[string]any); format["type"] != "json_schema" || format["name"] != "meal" || format["strict"] != true {
 			t.Errorf("text.format = %v", format)
 		}
-		_, _ = io.WriteString(writer, sse(
+		_, _ = io.WriteString(writer, streamBody(
 			`{"type":"response.output_text.delta","delta":"{\"kcal\":"}`,
 			`{"type":"response.output_text.delta","delta":"640}"}`,
 			`{"type":"response.output_text.done","text":"{\"kcal\":640}"}`,
@@ -101,12 +101,12 @@ func TestStream_DoneWithoutDeltasAndFailures(t *testing.T) {
 		finish    string
 		wantError error
 	}{
-		"done only":   {sse(`{"type":"response.output_text.done","text":"hi"}`, `{"type":"response.completed","response":{}}`), "hi", "stop", nil},
-		"incomplete":  {sse(`{"type":"response.output_text.delta","delta":"pa"}`, `{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}`), "pa", "max_output_tokens", nil},
-		"failed":      {sse(`{"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"}}}`), "", "error", llm.ErrServerError},
-		"cut off":     {sse(`{"type":"response.output_text.delta","delta":"par"}`), "par", "error", llm.ErrServerError},
-		"error event": {sse(`{"type":"error","code":"content_policy","message":"no"}`), "", "content_filter", llm.ErrContentFiltered},
-		"garbage":     {"data: {nope\n\n" + sse(`{"type":"response.completed"}`), "", "stop", nil},
+		"done only":   {streamBody(`{"type":"response.output_text.done","text":"hi"}`, `{"type":"response.completed","response":{}}`), "hi", "stop", nil},
+		"incomplete":  {streamBody(`{"type":"response.output_text.delta","delta":"pa"}`, `{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}`), "pa", "max_output_tokens", nil},
+		"failed":      {streamBody(`{"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"}}}`), "", "error", llm.ErrServerError},
+		"cut off":     {streamBody(`{"type":"response.output_text.delta","delta":"par"}`), "par", "error", llm.ErrServerError},
+		"error event": {streamBody(`{"type":"error","code":"content_policy","message":"no"}`), "", "content_filter", llm.ErrContentFiltered},
+		"garbage":     {"data: {nope\n\n" + streamBody(`{"type":"response.completed"}`), "", "stop", nil},
 	} {
 		client := newClient(t, func(writer http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(writer, testCase.body) })
 		response, err := client.Complete(context.Background(), llm.Request{Model: "m", Messages: []llm.Message{{Role: llm.RoleUser, Content: "x"}}})
@@ -330,24 +330,5 @@ func TestImageURL(t *testing.T) {
 	empty := llm.Request{Model: "m", Messages: []llm.Message{{Role: llm.RoleUser, Content: "x", Images: []llm.ImagePart{{}}}}}
 	if _, err := buildBody(empty); !errors.Is(err, llm.ErrInvalidRequest) {
 		t.Errorf("buildBody with an empty image: err = %v, want llm.ErrInvalidRequest", err)
-	}
-}
-
-func TestStatusSentinel(t *testing.T) {
-	t.Parallel()
-	for status, want := range map[int]error{
-		http.StatusUnauthorized:        llm.ErrAuthentication,
-		http.StatusForbidden:           llm.ErrAuthentication,
-		http.StatusPaymentRequired:     llm.ErrAuthentication,
-		http.StatusTooManyRequests:     llm.ErrRateLimited,
-		http.StatusRequestTimeout:      llm.ErrServerError,
-		http.StatusInternalServerError: llm.ErrServerError,
-		http.StatusBadGateway:          llm.ErrServerError,
-		http.StatusBadRequest:          llm.ErrInvalidRequest,
-		http.StatusNotFound:            llm.ErrInvalidRequest,
-	} {
-		if got := statusSentinel(status); !errors.Is(got, want) {
-			t.Errorf("statusSentinel(%d) = %v, want %v", status, got, want)
-		}
 	}
 }

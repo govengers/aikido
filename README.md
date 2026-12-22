@@ -23,7 +23,7 @@ Coding agents: start at [llms.txt](llms.txt) and [docs/wiki/Home.md](docs/wiki/H
 - Spend budget: `llm/budget` refuses model calls once a user's, tenant's or global limit per day or month is spent and charges the provider-billed cost, with the image, video, speech and decision capabilities still reachable.
 - Built-in file tools over any `vfs.Storage`: `read_file` (numbered lines), `write_file`, `edit_file`, `multi_edit`, `move_file`, `delete_file`, `list_files`, `grep`, `glob`, `search`, plus an optional `todo_write` plan tool.
 - File stores: memory, a directory confined by `os.Root`, any `fs.FS`; a copy-on-write overlay with change list and unified diff, mounts by path prefix; conformance suites for your own backends.
-- Images (chat and images endpoint), video jobs, text-to-speech, transcription with a correcting vocabulary, decision models; a `voice` package with speech in and out around an agent turn, an NDJSON `net/http` handler, and hands-free live calls with barge-in on streaming speech (`llm/elevenlabs`).
+- Images (chat and images endpoint), video jobs, text-to-speech, transcription with a correcting vocabulary, decision models; a `voice` package with speech in and out around an agent turn, an NDJSON `net/http` handler, and hands-free live calls with barge-in on streaming speech (`llm/elevenlabs`, Voxtral through `llm/mistral` on Mistral's API or a local server).
 - `tools/shell`, an opt-in virtual bash over the same file stores: pipes, loops, redirects and GNU-compatible commands (grep, sed, find, xargs, jq, awk, ...) checked against GNU in CI, with no host access unless the caller allows a program (git, kubectl).
 - Observability without logging: `llm.NewObservedClient` reports every model call to observers; adapters export Prometheus metrics (requests, duration, tokens, cost), OpenTelemetry GenAI spans and summed `llm.*` wide-event fields. `llm.Capability` finds an optional capability behind such decorators.
 - No host shell, no network tools, no logging, no environment reads in the library.
@@ -125,6 +125,7 @@ One completion, from [examples/chat-oneshot/main.go](examples/chat-oneshot/main.
 | [`vfs/vfstest`](docs/wiki/Files.md#writing-your-own-backend) | conformance suite |
 | [`voice`](docs/wiki/Voice.md) | speech in and out around an agent turn, NDJSON handler, live calls with barge-in |
 | [`llm/elevenlabs`](docs/wiki/Voice.md#live-calls) | streaming transcription and speech (ElevenLabs Scribe realtime, eleven v4 text-to-dialogue) |
+| [`llm/mistral`](docs/wiki/Voice.md#voxtral) | Voxtral speech, whole or streamed for live calls, on Mistral's API or a local server (mlx-audio, vLLM-Omni) |
 | [`cmd/aikido`](docs/wiki/CLI.md) | the CLI |
 
 ## Docs
@@ -135,7 +136,7 @@ One completion, from [examples/chat-oneshot/main.go](examples/chat-oneshot/main.
 - [Files](docs/wiki/Files.md): the `Storage` contract, backends, overlay, mount, own backends.
 - [Models](docs/wiki/Models.md): requests, streaming, OpenRouter, Codex.
 - [Media](docs/wiki/Media.md): images, video, speech, transcription, decision models.
-- [Voice](docs/wiki/Voice.md): voice turns and the NDJSON handler.
+- [Voice](docs/wiki/Voice.md): voice turns, the NDJSON handler, live calls, Voxtral.
 - [Observability](docs/wiki/Observability.md): `NewObservedClient`, the metrics, spans and wide-event fields.
 - [Budget](docs/wiki/Budget.md): spend caps on model calls, the `Ledger`, composition with the observed client.
 - [Postgres](docs/wiki/Postgres.md): the `postgresadapter` module: History, Locker, Ledger, migration.

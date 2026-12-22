@@ -102,9 +102,34 @@ go func() { for audio := range microphone { _ = call.Write(audio) } }() // 16-bi
 for event := range call.Events() { /* to the client */ }
 ```
 
-- **Streaming providers.** `llm.LiveTranscriber` (PCM in, partial and committed transcripts out) and `llm.LiveSpeaker` (text in as it is written, PCM out) are optional capabilities like `SpeechGenerator`. `llm/elevenlabs` implements both: Scribe realtime (`scribe_v3_live`, commit strategies manual, `vad` and `turn_prediction`) and the text-to-dialogue stream-input socket (`eleven_v4_turbo`; the only streaming input of the v3 and v4 models). The first text of a speech is flushed, later text is held by the API for intonation.
+- **Streaming providers.** `llm.LiveTranscriber` (PCM in, partial and committed transcripts out) and `llm.LiveSpeaker` (text in as it is written, PCM out) are optional capabilities like `SpeechGenerator`. `llm/elevenlabs` implements both: Scribe realtime (`scribe_v3_live`, commit strategies manual, `vad` and `turn_prediction`) and the text-to-dialogue stream-input socket (`eleven_v4_turbo`; the only streaming input of the v3 and v4 models). The first text of a speech is flushed, later text is held by the API for intonation. `llm/mistral` is a `LiveSpeaker` with Voxtral ([below](#voxtral)).
 - **Turns.** The transcriber's commit ends a stretch of speech, not yet the turn. The call estimates whether the caller finished: `CallOptions.TurnJudge` reads the words (`NewDecisionTurnJudge(openRouterClient, "")` asks the decision model `typesafe/jev-1.16`, about 0.2 s; the default `TextTurnJudge` reads the last word and the punctuation), and with `CommitTurnPrediction` the transcriber's estimate from the sound weighs in (estimate = words × (0.5 + 0.5 × sound)). The reply starts at once but is held for `MaximumTurnWait` (3 s) × (1 - estimate); nothing of it reaches `Events` before that (`EventTurnDecision` reports both estimates and the hold). Words or speech energy before the hold ran out keep it back; the next stretch joins the turn (the transcriber's full stop at the pause and the capital after it are dropped) and the held reply is dropped unheard. After the hold, `EventUtterance` follows and the reply plays, often at once since it was prepared in the hold. An estimate under `CheckInBelow` (0.25) asks `CheckInPrompt` once the hold passed in silence: a yes answers the turn, a no says `GoAheadPrompt` and keeps it open, more words continue it. The agent's text is cut into sentences (`Speakable`) and spoken while it streams (`EventReplyText`, `EventReplyAudio`); what the model says before a tool call is spoken while the tool runs. The speech socket opens beside the first model call.
 - **Barge-in.** A reply counts as audible until its sound should have played out at the client (the PCM handed out, pauses and a 300 ms slack), also after `EventTurnEnd`: synthesis runs faster than playback. A partial transcript while a reply is audible sends `EventPause` (hold playback). `CallOptions.InterruptWords` (3) words that are not `Backchannels` stop the reply (`EventInterrupted`, drop unplayed audio). A committed backchannel ("mhm", "okay", "genau") or `ResumeAfter` (1.2 s) of silence sends `EventResume`. Echo cancellation belongs to the client (`getUserMedia` with `echoCancellation`), or the agent interrupts itself.
 - **History of an interrupted reply.** What the caller heard stays, marked ` [interrupted by the user]`: the share of the sound played is taken as the share of the text, cut at a word; for a reply still being written, the text handed to the speech; tool calls of the cut reply are dropped. Words of a turn that was interrupted before it said anything open the next turn.
 - **Timing.** `EventTurnEnd` carries `TurnTiming`: first text, first audio and total, measured from the commit.
 - **Events of a turn carry its number.** A client drops the audio of an interrupted turn, also a chunk that arrives after `EventInterrupted`.
+
+### Voxtral
+
+`llm/mistral` speaks the replies with Mistral's Voxtral TTS, on Mistral's API or on a local server that runs the open-weights `Voxtral-4B-TTS-2603`. It is a `LiveSpeaker` for `voice.Call` and a `SpeechGenerator` for `voice.Pipeline`; the transcriber stays ElevenLabs.
+
+```go
+speaker, err := mistral.NewClient(&mistral.Options{APIKey: mistralKey}) // Mistral's API, voxtral-mini-tts-3-1
+call, err := voice.StartCall(ctx, &voice.CallOptions{
+	Transcriber: elevenLabs,
+	Speaker:     speaker,
+	Speech:      llm.LiveSpeechRequest{Voice: mistral.VoiceHeidi},
+	// ...
+})
+
+// the same on a local mlx-audio server (python -m mlx_audio.server --port 8000)
+speaker, err := mistral.NewClient(&mistral.Options{BaseURL: "http://127.0.0.1:8000/v1", Dialect: mistral.DialectOpenAI})
+speech := llm.LiveSpeechRequest{Model: "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16", Voice: mistral.VoiceGermanFemale}
+```
+
+- **How it streams.** Each sentence the call says is one streamed `POST /audio/speech`; sentences that come while one is spoken go out together in the next request. The sound arrives as 16-bit mono PCM at 24 kHz, the only rate Voxtral has (`SampleRate` other than 0 or 24000 is `llm.ErrInvalidRequest`). Each sentence is a generation of its own, so there is no intonation across sentences.
+- **Dialects.** `DialectMistral` (default) is Mistral's API and needs `APIKey`; default model `voxtral-mini-tts-3-1`, German presets `VoiceHeidi` (`voice_481`) and `VoiceJonas` (`voice_3158`), any other preset or saved voice id works. `DialectOpenAI` is a server with OpenAI's speech API: mlx-audio (its model names are the MLX conversions), voxtral-tts-server, vLLM-Omni (`ModelVoxtral4BTTS2603`, the default); German presets `de_female` and `de_male`. The spoken language follows the text.
+- **Latency, measured 22.12.2026 on an M5 Max.** mlx-audio bf16: first sound about 0.7 s after the first sentence, synthesis at 0.35 times real time. voxtral-tts-server: about 1 s, and slower than real time, too slow for a call. Mistral's API streaming was not measured.
+- **Without streaming.** OpenRouter serves `mistralai/voxtral-mini-tts-3-1` through `openrouter.Client.Speak` (0.000013 USD per character): enough for `voice.Pipeline`, which speaks sentence by sentence anyway, but the whole sentence is synthesized before its first sound (0.5 to 0.8 s for one sentence), and it is no `LiveSpeaker`. Details in [Media](Media.md#voxtral).
+- **Failures** match the `llm` sentinels (`ErrAuthentication`, `ErrRateLimited`, `ErrServerError`, `ErrInvalidRequest`, `ErrInvalidResponse`) and end the speech: `Err` after `Audio` closed. Nothing is retried, nothing is logged.
+

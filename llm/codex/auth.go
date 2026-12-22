@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/govengers/aikido/internal/httpstatus"
 	"github.com/govengers/aikido/llm"
 )
 
@@ -184,7 +185,7 @@ func StartDeviceLogin(ctx context.Context, options *LoginOptions) (DeviceCode, e
 	case status == http.StatusNotFound:
 		return DeviceCode{}, ErrDeviceLoginDisabled
 	case status != http.StatusOK:
-		return DeviceCode{}, fmt.Errorf("aikido/codex: device code: status %d: %w", status, statusSentinel(status))
+		return DeviceCode{}, fmt.Errorf("aikido/codex: device code: status %d: %w", status, httpstatus.Sentinel(status))
 	}
 	var response struct {
 		DeviceAuthorizationID string          `json:"device_auth_id"`
@@ -237,7 +238,7 @@ func PollDeviceLogin(ctx context.Context, options *LoginOptions, deviceCode Devi
 		case http.StatusForbidden, http.StatusNotFound:
 			// not confirmed yet
 		default:
-			return Tokens{}, fmt.Errorf("aikido/codex: device login: status %d: %w", status, statusSentinel(status))
+			return Tokens{}, fmt.Errorf("aikido/codex: device login: status %d: %w", status, httpstatus.Sentinel(status))
 		}
 		if time.Now().Add(deviceCode.Interval).After(deviceCode.ExpiresAt) {
 			return Tokens{}, errors.New("aikido/codex: device code expired before it was confirmed")
@@ -425,7 +426,7 @@ func refreshError(status int, body []byte) error {
 }
 
 func tokenEndpointError(status int) error {
-	return fmt.Errorf("aikido/codex: token endpoint: status %d: %w", status, statusSentinel(status))
+	return fmt.Errorf("aikido/codex: token endpoint: status %d: %w", status, httpstatus.Sentinel(status))
 }
 
 func tokensFromResponse(body []byte) (Tokens, error) {

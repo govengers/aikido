@@ -13,30 +13,6 @@ import (
 	"github.com/govengers/aikido/retry"
 )
 
-func TestClassifySentinel(t *testing.T) {
-	t.Parallel()
-	testCases := []struct {
-		status int
-		want   error
-	}{
-		{http.StatusUnauthorized, llm.ErrAuthentication},
-		{http.StatusPaymentRequired, llm.ErrAuthentication},
-		{http.StatusForbidden, llm.ErrAuthentication},
-		{http.StatusTooManyRequests, llm.ErrRateLimited},
-		{http.StatusRequestTimeout, llm.ErrServerError},
-		{http.StatusBadRequest, llm.ErrInvalidRequest},
-		{http.StatusNotFound, llm.ErrInvalidRequest},
-		{http.StatusInternalServerError, llm.ErrServerError},
-		{http.StatusServiceUnavailable, llm.ErrServerError},
-		{http.StatusCreated, llm.ErrServerError},
-	}
-	for _, testCase := range testCases {
-		if got := classifySentinel(testCase.status); !errors.Is(got, testCase.want) {
-			t.Errorf("classifySentinel(%d) = %v, want %v", testCase.status, got, testCase.want)
-		}
-	}
-}
-
 // TestAPIError_AsAndIs pins the contract of the exported error: the fields
 // through errors.As, the sentinel through errors.Is, the message text as
 // before the type existed.

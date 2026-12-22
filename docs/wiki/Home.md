@@ -36,7 +36,9 @@ Constructors with settings are `New(options *Options) (*X, error)` or `NewX(opti
 | `vfs/overlay` | copy-on-write over any `Storage`: `Changes`, `Commit`, `Discard`, `UnifiedDiff` | [Files](Files.md#overlay) |
 | `vfs/mount` | several storages in one tree by path prefix | [Files](Files.md#mount) |
 | `vfs/vfstest` | conformance suite for your own `Storage` | [Files](Files.md#writing-your-own-backend) |
-| `voice` | speech in and out around one agent turn, NDJSON `net/http` handler | [Voice](Voice.md) |
+| `voice` | speech in and out around one agent turn, NDJSON `net/http` handler, live calls with barge-in | [Voice](Voice.md) |
+| `llm/elevenlabs` | streaming transcription and speech for live calls (ElevenLabs Scribe realtime, eleven v4 text-to-dialogue) | [Voice](Voice.md#live-calls) |
+| `llm/mistral` | Voxtral speech, whole or streamed for live calls, on Mistral's API or a local server | [Voice](Voice.md#voxtral) |
 | `cmd/aikido` | the CLI | [CLI](CLI.md) |
 
 ## Which package for which need
@@ -49,6 +51,7 @@ Constructors with settings are `New(options *Options) (*X, error)` or `NewX(opti
 - Images, video, speech, transcription, decision models: [Media](Media.md). Example: [examples/image-generation](../../examples/image-generation/main.go).
 - An agent that works with shell commands (grep, sed, find, xargs, loops) on its files, or runs a few allowed host programs: `tools/shell` ([Shell](Shell.md)).
 - Voice in and out of an agent turn over HTTP: `voice`. Example: [examples/voicebot](../../examples/voicebot/main.go).
+- A hands-free voice call: `voice.Call` on `llm/elevenlabs`, speaking with `llm/elevenlabs` or Voxtral through `llm/mistral` ([Voice](Voice.md#live-calls)).
 - A ChatGPT subscription instead of an API key: `llm/codex` (no tools).
 - More than one replica: `postgresadapter.History` and `postgresadapter.Locker` ([Postgres](Postgres.md)), or your own, checked with `historytest` and `lockertest`.
 - A spending cap per user, tenant or overall: `llm/budget` ([Budget](Budget.md)).

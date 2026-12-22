@@ -72,5 +72,5 @@ The [postgresadapter](Postgres.md#tests) module runs all three on one embedded P
 
 - `just test`: unit tests with `-race` and the 80 % coverage gate.
 - `just test-e2e`: [test/e2e](../../test/e2e) runs the built `aikido` binary and the public library API against a fake OpenRouter that speaks the real wire format (build tag `e2e`); skipped when suite and inputs equal a green run.
-- `just smoke`: the `smoke`-tagged tests against the live API; needs `OPENROUTER_API_KEY` and spends money.
+- `just smoke`: the `smoke`-tagged tests against the live API; needs `OPENROUTER_API_KEY` and spends money. `llm/mistral`'s smoke test speaks on each Voxtral server it is given: `MISTRAL_API_KEY` for Mistral's API, `AIKIDO_VOXTRAL_URL` (root up to `/v1`) and `AIKIDO_VOXTRAL_MODEL` for a local one.
 - Every package's `example_test.go` holds runnable examples; the snippets in this wiki are taken from them.

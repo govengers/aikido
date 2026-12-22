@@ -1,6 +1,6 @@
 # Media
 
-Beyond chat, model abilities are optional interfaces on the client: `llm.ImageGenerator`, `llm.SpeechGenerator`, `llm.VideoGenerator`, `llm.Decider`. Code that holds an `llm.Client` type-asserts; `*openrouter.Client` and `*llmtest.StubClient` implement all four, `*codex.Client` none. Transcription runs on any client whose provider accepts audio input. Every snippet below is from [llm/example_test.go](../../llm/example_test.go), where a `StubClient` stands in for OpenRouter.
+Beyond chat, model abilities are optional interfaces on the client: `llm.ImageGenerator`, `llm.SpeechGenerator`, `llm.VideoGenerator`, `llm.Decider`. Code that holds an `llm.Client` type-asserts; `*openrouter.Client` and `*llmtest.StubClient` implement all four, `*mistral.Client` only `SpeechGenerator`, `*codex.Client` none. Transcription runs on any client whose provider accepts audio input. Every snippet below is from [llm/example_test.go](../../llm/example_test.go), where a `StubClient` stands in for OpenRouter.
 
 ## Images
 
@@ -78,6 +78,10 @@ Every model accepts a closed list of durations, resolutions, ratios and sizes an
 ```
 
 `Format` is `mp3` (`audio/mpeg`) or `pcm` (16-bit little-endian mono, OpenRouter's default). OpenRouter reports no cost on speech: `SpeechResponse` has no `Usage`, the price is on `GET /api/v1/generation?id=<GenerationID>` some seconds later, or computed per character ([Voice](Voice.md#usage)).
+
+### Voxtral
+
+Mistral's Voxtral speaks through the same `Speak`: `Model: "mistralai/voxtral-mini-tts-3-1"`, a voice such as `voice_481` (Heidi) or `voice_3158` (Jonas) for German, `en_paul_neutral` or `gb_jane_neutral` (the spoken language follows the text, not the voice). 0.000013 USD per character, a sentence in 0.5 to 0.8 s, mp3 at 22.05 kHz, `pcm` as 16-bit at 24 kHz (`audio/pcm;rate=24000;channels=1`), checked 22.12.2026. OpenRouter does not stream it: the first sound waits for the whole sentence. For a stream, and for Mistral's API or a local server directly, `llm/mistral`'s `Client` is a `SpeechGenerator` and an `llm.LiveSpeaker` ([Voice](Voice.md#voxtral)); its `Speak` takes `mp3`, `wav`, `pcm` (16-bit, converted from Mistral's 32-bit float), `flac` and `opus`, and no `Speed`.
 
 ## Transcription and vocabulary
 
