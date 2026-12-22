@@ -1,6 +1,7 @@
 // Package openrouter implements llm.Client against OpenRouter
 // (https://openrouter.ai). Streaming-first; tool-call assembly; 429/5xx
-// retry at stream-start. The SSE parser is inlined here per ADR-022.
+// retry at stream-start. The stream decoder is inlined here per ADR-022;
+// internal/sse reads its lines.
 package openrouter
 
 import (

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/govengers/aikido/internal/httpstatus"
 	"github.com/govengers/aikido/llm"
 	"github.com/govengers/aikido/retry"
 )
@@ -50,7 +51,7 @@ func (e *APIError) Error() string {
 
 // Unwrap returns the llm sentinel for StatusCode, so errors.Is matches it.
 func (e *APIError) Unwrap() error {
-	return classifySentinel(e.StatusCode)
+	return httpstatus.Sentinel(e.StatusCode)
 }
 
 // classifyHTTPError reads (and closes) the body of an answer with an
@@ -104,28 +105,6 @@ func errorCodeText(raw json.RawMessage) string {
 // text only (LIB-010).
 func decodeError(operation string, err error) error {
 	return fmt.Errorf("openrouter: %s: %v: %w", operation, err, llm.ErrInvalidResponse) //nolint:errorlint // LIB-010: the decoder error is text, ErrInvalidResponse the contract
-}
-
-// classifySentinel maps HTTP status onto an llm sentinel. See
-// OPENROUTER-DETAILS.md for the rationale on each row.
-func classifySentinel(status int) error {
-	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return llm.ErrAuthentication
-	case status == http.StatusPaymentRequired:
-		// 402: insufficient credits. Auth-class: the caller must fix something.
-		return llm.ErrAuthentication
-	case status == http.StatusTooManyRequests:
-		return llm.ErrRateLimited
-	case status >= 500 && status <= 599:
-		return llm.ErrServerError
-	case status == http.StatusRequestTimeout:
-		return llm.ErrServerError
-	case status >= 400 && status <= 499:
-		return llm.ErrInvalidRequest
-	default:
-		return llm.ErrServerError
-	}
 }
 
 // decodeErrorEnvelope parses the OpenRouter error JSON. It returns nil when

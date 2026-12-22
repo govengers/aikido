@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/govengers/aikido/internal/sse"
 	"github.com/govengers/aikido/llm"
 )
 
@@ -89,7 +90,7 @@ func processStream(ctx context.Context, body io.Reader, out chan<- llm.Event, st
 		if ctx.Err() != nil {
 			return
 		}
-		payload, ok := ssePayload(scanner.Text())
+		payload, ok := sse.Data(scanner.Text())
 		if !ok {
 			continue
 		}
@@ -103,18 +104,6 @@ func processStream(ctx context.Context, body io.Reader, out chan<- llm.Event, st
 		return
 	}
 	decoder.handleStreamEnd(scanner.Err())
-}
-
-// ssePayload returns the payload of a `data:` line. Blank lines, comment
-// lines (OpenRouter sends `: OPENROUTER PROCESSING` as a keepalive), other
-// SSE fields and empty payloads are not payloads.
-func ssePayload(line string) (string, bool) {
-	data, isData := strings.CutPrefix(strings.TrimRight(line, "\r"), "data:")
-	if !isData {
-		return "", false
-	}
-	payload := strings.TrimSpace(data)
-	return payload, payload != ""
 }
 
 // emit sends event unless ctx is done. It does NOT close out.

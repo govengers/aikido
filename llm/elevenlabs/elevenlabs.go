@@ -16,6 +16,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/govengers/aikido/internal/httpstatus"
 	"github.com/govengers/aikido/llm"
 )
 
@@ -84,26 +85,12 @@ func (c *Client) dial(ctx context.Context, path string, parameters url.Values) (
 	}
 	if err != nil {
 		if response != nil {
-			return nil, fmt.Errorf("aikido/elevenlabs: open %s: status %d: %w", path, response.StatusCode, statusError(response.StatusCode))
+			return nil, fmt.Errorf("aikido/elevenlabs: open %s: status %d: %w", path, response.StatusCode, httpstatus.Sentinel(response.StatusCode))
 		}
 		return nil, fmt.Errorf("aikido/elevenlabs: open %s: %w", path, err)
 	}
 	connection.SetReadLimit(maximumMessageBytes)
 	return connection, nil
-}
-
-// statusError maps a refused handshake onto the llm sentinels.
-func statusError(status int) error {
-	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return llm.ErrAuthentication
-	case status == http.StatusTooManyRequests:
-		return llm.ErrRateLimited
-	case status >= http.StatusInternalServerError:
-		return llm.ErrServerError
-	default:
-		return llm.ErrInvalidRequest
-	}
 }
 
 // writeJSON sends one message within writeTimeout; a failed write closes the
