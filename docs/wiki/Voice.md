@@ -133,3 +133,16 @@ speech := llm.LiveSpeechRequest{Model: "mlx-community/Voxtral-4B-TTS-2603-mlx-bf
 - **Without streaming.** OpenRouter serves `mistralai/voxtral-mini-tts-3-1` through `openrouter.Client.Speak` (0.000013 USD per character): enough for `voice.Pipeline`, which speaks sentence by sentence anyway, but the whole sentence is synthesized before its first sound (0.5 to 0.8 s for one sentence), and it is no `LiveSpeaker`. Details in [Media](Media.md#voxtral).
 - **Failures** match the `llm` sentinels (`ErrAuthentication`, `ErrRateLimited`, `ErrServerError`, `ErrInvalidRequest`, `ErrInvalidResponse`) and end the speech: `Err` after `Audio` closed. Nothing is retried, nothing is logged.
 
+
+## Local transcription
+
+`llm/segmented` makes a clip-only transcription server (OpenAI's `POST /audio/transcriptions`: mlx-audio with Cohere Transcribe 2, a Whisper server) an `llm.LiveTranscriber`. It cuts the audio by loudness, transcribes the speech so far every 500 ms for partials and once more on a pause.
+
+```go
+ears, err := segmented.NewClient(&segmented.Options{BaseURL: "http://127.0.0.1:8000/v1", Model: "mlx-community/cohere-transcribe-2.0-8bit"})
+// in voice.CallOptions:
+// Transcriber:   ears,
+// Transcription: llm.LiveTranscriptionRequest{SampleRate: 16000, Language: "de", Commit: llm.CommitVoiceActivity},
+```
+
+There is no turn prediction: `llm.CommitTurnPrediction` is refused, and the call's turn judge decides on the words alone. The pause detection is by energy, so feed it noise-suppressed audio. Pass the language; short clips are detected badly.
