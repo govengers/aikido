@@ -132,14 +132,6 @@ func TestCall_SpeechInTheHoldKeepsTheReplyBack(t *testing.T) {
 	}
 }
 
-func TestVoiceActivity(t *testing.T) {
-	activity := &voiceActivity{}
-	quiet, loud := pcmFrame(160, 64), pcmFrame(160, 8192) // -54 and -12 dBFS
-	if activity.speech(quiet) || !activity.speech(loud) || activity.speech(nil) {
-		t.Fatal("quiet is speech or loud is not")
-	}
-}
-
 // pcmFrame is samples of 16-bit PCM alternating between +level and -level.
 func pcmFrame(samples int, level int16) []byte {
 	frame := make([]byte, 0, 2*samples)

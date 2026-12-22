@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/govengers/aikido/agent"
+	"github.com/govengers/aikido/internal/voiceactivity"
 	"github.com/govengers/aikido/llm"
 )
 
@@ -126,7 +127,7 @@ type Call struct {
 	turnsDone     chan turnResult
 	judged        chan judgement
 	voiced        chan struct{} // the caller's audio holds speech
-	activity      voiceActivity
+	activity      voiceactivity.Detector
 	cancel        context.CancelFunc
 	finished      chan struct{}
 	turns         sync.WaitGroup
@@ -244,7 +245,7 @@ func stoppedTimer() *time.Timer {
 // Write sends the caller's audio, 16-bit little-endian mono PCM at
 // CallOptions.Transcription's sample rate.
 func (c *Call) Write(audio []byte) error {
-	if c.activity.speech(audio) {
+	if c.activity.Speech(audio) {
 		select {
 		case c.voiced <- struct{}{}:
 		default: // the loop has not taken the last one yet

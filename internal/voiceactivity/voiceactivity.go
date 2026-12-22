@@ -1,4 +1,6 @@
-package voice
+// Package voiceactivity tells speech from background by the energy of PCM
+// audio.
+package voiceactivity
 
 import (
 	"encoding/binary"
@@ -11,18 +13,17 @@ import (
 // browser's noise suppression.
 const minimumSpeechLevel = 0.02
 
-// voiceActivity tells speech from background in the caller's audio, so a
-// held reply waits as soon as the caller speaks again, before the
-// transcriber's first partial (0.3 to 0.5 s later). The background level
+// Detector tells speech from background in a speaker's audio. Its zero value
+// is ready, and it is safe for concurrent use. The background level
 // follows the quietest frames down at once and louder ones up slowly.
-type voiceActivity struct {
+type Detector struct {
 	mutex      sync.Mutex
 	background float64
 	heard      bool // background holds a level
 }
 
-// speech reports whether the 16-bit little-endian PCM frame holds speech.
-func (v *voiceActivity) speech(audio []byte) bool {
+// Speech reports whether the 16-bit little-endian PCM frame holds speech.
+func (v *Detector) Speech(audio []byte) bool {
 	level := rootMeanSquare(audio)
 	v.mutex.Lock()
 	defer v.mutex.Unlock()

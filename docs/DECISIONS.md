@@ -1156,3 +1156,18 @@ metrics.
 - The HTTP status mapping (written out in openrouter, codex and elevenlabs) and the SSE data-line reader (openrouter and codex) moved to `internal/httpstatus` and `internal/sse` first, so the new client calls them instead of adding a copy.
 
 **Consequences.** Verified live on 22.12.2026 against local servers on an M5 Max, two German sentences, the second said after the first sound, transcribed back through OpenRouter: mlx-audio (`mlx-community/Voxtral-4B-TTS-2603-mlx-bf16`) gives the first sound 0.66 to 0.73 s after the first `Say` and runs at 0.35 times real time, word for word; voxtral-tts-server gives it after 0.95 s warm, runs at 1.05 to 1.3 times real time (slower than playback) and sometimes speaks a garbled phrase before the text, with `Speak` too. Mistral's own streaming is tested only against a fake built from its documented events, for want of a key; that `voxtral-mini-tts-3-1` is a model id of Mistral's API is taken from OpenRouter (Mistral's docs name `voxtral-mini-tts-3-0`). Each sentence is a generation of its own, so there is no intonation across sentences, and each pays the time to its first sound (mlx-audio sends its first chunk after its `streaming_interval`, 2 s of sound by default; 0.5 s would bring the first sound to some 0.2 s, but the field is mlx-audio's own and not sent). `llm/elevenlabs` now maps 402 and 408 like the other clients, `llm/codex` a status that is no error at all to `llm.ErrServerError`.
+
+## ADR-052 - Live transcription on a clip model by cutting at pauses
+
+**Date:** 22.12.2026
+**Status:** Accepted
+
+**Context.** `voice.Call` needs an `llm.LiveTranscriber`. The best local transcription models (Cohere Transcribe 2, Whisper) take whole clips; mlx-audio serves them on OpenAI's `POST /audio/transcriptions`.
+
+**Decision.** `llm/segmented` cuts the audio with the energy detector `voice.Call` already uses (moved to `internal/voiceactivity`), sends the speech so far every 500 ms of audio for a partial and once more after `SilenceThreshold` for the committed transcript, one request at a time.
+
+- A clip model is fast enough for this: Cohere Transcribe 2 (8 bit, mlx-audio, M5 Max) answers an utterance of a few seconds in about 0.1 s.
+- No neural voice detector: it would add a model runtime to the library. Loud noise counts as speech; a noise-suppressing microphone is assumed.
+- No turn prediction, so `CommitTurnPrediction` is refused: accepted silently, `voice.Call` would read the missing probability as "not finished" and halve its estimate.
+
+**Consequences.** Every partial transcribes the segment again from its start, so the work grows with the square of its length, bounded by the 30 s segment limit. A transcription request that fails ends the call.
